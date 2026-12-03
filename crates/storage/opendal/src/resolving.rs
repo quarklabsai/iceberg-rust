@@ -89,6 +89,9 @@ fn build_storage_for_scheme(
     scheme: &'static str,
     props: &HashMap<String, String>,
     #[cfg(feature = "opendal-s3")] customized_credential_load: &Option<CustomAwsCredentialLoader>,
+    #[cfg(feature = "opendal-azdls")] azure_credential_load: &Option<
+        crate::CustomAzureCredentialLoader,
+    >,
 ) -> Result<OpenDalStorage> {
     let client_config = OpenDalClientConfig::from_properties(props)?;
     match scheme {
@@ -124,6 +127,7 @@ fn build_storage_for_scheme(
             Ok(OpenDalStorage::Azdls {
                 config: Arc::new(config),
                 client_config,
+                customized_credential_load: azure_credential_load.clone(),
             })
         }
         #[cfg(feature = "opendal-fs")]
@@ -192,6 +196,14 @@ pub struct OpenDalResolvingStorageFactory {
         serialize_with = "crate::serialize_custom_credential_loader"
     )]
     customized_credential_load: Option<CustomAwsCredentialLoader>,
+    /// Custom Azure credential loader for Azure Data Lake Storage.
+    #[cfg(feature = "opendal-azdls")]
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::serialize_custom_azure_credential_loader"
+    )]
+    azure_credential_load: Option<crate::CustomAzureCredentialLoader>,
 }
 
 impl Default for OpenDalResolvingStorageFactory {
@@ -206,6 +218,8 @@ impl OpenDalResolvingStorageFactory {
         Self {
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: None,
+            #[cfg(feature = "opendal-azdls")]
+            azure_credential_load: None,
         }
     }
 
@@ -213,6 +227,19 @@ impl OpenDalResolvingStorageFactory {
     #[cfg(feature = "opendal-s3")]
     pub fn with_s3_credential_loader(mut self, loader: CustomAwsCredentialLoader) -> Self {
         self.customized_credential_load = Some(loader);
+        self
+    }
+
+    /// Set a custom Azure credential loader for Azure Data Lake Storage.
+    ///
+    /// It is tried after a SAS token or account key the configuration
+    /// carries, and before reqsign's default chain.
+    #[cfg(feature = "opendal-azdls")]
+    pub fn with_azdls_credential_loader(
+        mut self,
+        loader: crate::CustomAzureCredentialLoader,
+    ) -> Self {
+        self.azure_credential_load = Some(loader);
         self
     }
 }
@@ -228,6 +255,8 @@ impl OpenDalResolvingStorageFactory {
             storages: RwLock::new(HashMap::new()),
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: self.customized_credential_load.clone(),
+            #[cfg(feature = "opendal-azdls")]
+            azure_credential_load: self.azure_credential_load.clone(),
         }
     }
 }
@@ -256,6 +285,10 @@ pub struct OpenDalResolvingStorage {
     #[cfg(feature = "opendal-s3")]
     #[serde(skip)]
     customized_credential_load: Option<CustomAwsCredentialLoader>,
+    /// Custom Azure credential loader for Azure Data Lake Storage.
+    #[cfg(feature = "opendal-azdls")]
+    #[serde(skip)]
+    azure_credential_load: Option<crate::CustomAzureCredentialLoader>,
 }
 
 impl OpenDalResolvingStorage {
@@ -321,6 +354,8 @@ impl OpenDalResolvingStorage {
                 config.props(),
                 #[cfg(feature = "opendal-s3")]
                 &self.customized_credential_load,
+                #[cfg(feature = "opendal-azdls")]
+                &self.azure_credential_load,
             )
         })?;
         let storage = Arc::new(storage);
@@ -442,6 +477,50 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "opendal-azdls")]
+    #[derive(Debug)]
+    struct EmptyAzureCredentialLoader;
+
+    #[cfg(feature = "opendal-azdls")]
+    impl reqsign_core::ProvideCredential for EmptyAzureCredentialLoader {
+        type Credential = crate::AzureCredential;
+
+        async fn provide_credential(
+            &self,
+            _ctx: &reqsign_core::Context,
+        ) -> reqsign_core::Result<Option<crate::AzureCredential>> {
+            Ok(None)
+        }
+    }
+
+    #[cfg(feature = "opendal-azdls")]
+    #[test]
+    fn test_azure_loader_reaches_built_storage_and_blocks_serialization() {
+        let factory = OpenDalResolvingStorageFactory::new().with_azdls_credential_loader(
+            crate::CustomAzureCredentialLoader::new(EmptyAzureCredentialLoader),
+        );
+        assert!(serde_json::to_string(&factory).is_err());
+
+        let storage = build_storage_for_scheme(
+            "azdls",
+            &HashMap::new(),
+            #[cfg(feature = "opendal-s3")]
+            &None,
+            &factory.azure_credential_load,
+        )
+        .unwrap();
+        assert!(
+            matches!(storage, OpenDalStorage::Azdls {
+                customized_credential_load: Some(_),
+                ..
+            }),
+            "expected an Azdls storage carrying the loader, got {storage:?}"
+        );
+
+        let plain = OpenDalResolvingStorageFactory::new();
+        assert!(serde_json::to_string(&plain).is_ok());
+    }
+
     /// Builds a resolving storage with empty config, suitable for `resolve()`
     /// calls that don't actually hit any backend.
     fn empty_resolving_storage() -> OpenDalResolvingStorage {
@@ -450,6 +529,8 @@ mod tests {
             storages: RwLock::new(HashMap::new()),
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: None,
+            #[cfg(feature = "opendal-azdls")]
+            azure_credential_load: None,
         }
     }
 

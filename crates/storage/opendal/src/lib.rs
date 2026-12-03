@@ -52,6 +52,7 @@ cfg_if! {
     if #[cfg(feature = "opendal-azdls")] {
         mod azdls;
         use azdls::*;
+        pub use azdls::{AzureCredential, CustomAzureCredentialLoader};
         use opendal::services::AzdlsConfig;
     }
 }
@@ -260,10 +261,32 @@ pub enum OpenDalStorageFactory {
     Oss,
     /// Azure Data Lake Storage factory.
     #[cfg(feature = "opendal-azdls")]
-    Azdls,
+    Azdls {
+        /// Custom Azure credential loader, tried after the credentials the
+        /// configuration carries.
+        #[serde(
+            skip_deserializing,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_custom_azure_credential_loader"
+        )]
+        customized_credential_load: Option<CustomAzureCredentialLoader>,
+    },
     /// HuggingFace Hub storage factory.
     #[cfg(feature = "opendal-hf")]
     Hf,
+}
+
+#[cfg(feature = "opendal-azdls")]
+pub(crate) fn serialize_custom_azure_credential_loader<S>(
+    _loader: &Option<CustomAzureCredentialLoader>,
+    _serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    Err(serde::ser::Error::custom(
+        "custom Azure credential loaders cannot be serialized",
+    ))
 }
 
 #[cfg(feature = "opendal-s3")]
@@ -325,9 +348,12 @@ impl OpenDalStorageFactory {
                 client_config,
             }),
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorageFactory::Azdls => Ok(OpenDalStorage::Azdls {
+            OpenDalStorageFactory::Azdls {
+                customized_credential_load,
+            } => Ok(OpenDalStorage::Azdls {
                 config: azdls_config_parse(config.props().clone())?.into(),
                 client_config,
+                customized_credential_load: customized_credential_load.clone(),
             }),
             #[cfg(feature = "opendal-hf")]
             OpenDalStorageFactory::Hf => Ok(OpenDalStorage::Hf {
@@ -433,6 +459,9 @@ pub enum OpenDalStorage {
         /// Backend-independent client settings.
         #[serde(default)]
         client_config: OpenDalClientConfig,
+        /// Custom Azure credential loader.
+        #[serde(skip)]
+        customized_credential_load: Option<CustomAzureCredentialLoader>,
     },
     /// HuggingFace Hub storage variant.
     ///
@@ -545,7 +574,11 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config, .. } => azdls_create_operator(path, config)?,
+            OpenDalStorage::Azdls {
+                config,
+                customized_credential_load,
+                ..
+            } => azdls_create_operator(path, config, customized_credential_load)?,
             #[cfg(feature = "opendal-hf")]
             OpenDalStorage::Hf { config, .. } => hf_config_build(config, path)?,
             #[cfg(all(
@@ -1123,7 +1156,9 @@ mod tests {
             #[cfg(feature = "opendal-oss")]
             OpenDalStorageFactory::Oss,
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorageFactory::Azdls,
+            OpenDalStorageFactory::Azdls {
+                customized_credential_load: None,
+            },
             #[cfg(feature = "opendal-hf")]
             OpenDalStorageFactory::Hf,
             #[cfg(feature = "opendal-hdfs-native")]
@@ -1369,6 +1404,7 @@ mod tests {
                 ..Default::default()
             }),
             client_config: OpenDalClientConfig::default(),
+            customized_credential_load: None,
         };
 
         assert_eq!(
