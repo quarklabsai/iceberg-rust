@@ -101,6 +101,21 @@ pub trait Catalog: Debug + Sync + Send {
     /// Load table from the catalog.
     async fn load_table(&self, table: &TableIdent) -> Result<Table>;
 
+    /// Load a table whose metadata may carry only the snapshots that a branch
+    /// or tag references.
+    ///
+    /// A catalog that supports it (the REST `snapshots=refs` load mode) skips
+    /// the rest of the snapshot history, which keeps a reload cheap after an
+    /// append to a table with a long history. The returned snapshot list may
+    /// therefore be incomplete: it must not be used to prove that a snapshot
+    /// is absent, to read an older snapshot, or to plan maintenance. Use
+    /// `load_table` for those.
+    ///
+    /// The default implementation is a full `load_table`.
+    async fn load_table_refs(&self, table: &TableIdent) -> Result<Table> {
+        self.load_table(table).await
+    }
+
     /// Drop a table from the catalog, or returns error if it doesn't exist.
     async fn drop_table(&self, table: &TableIdent) -> Result<()>;
 

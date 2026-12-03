@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
@@ -479,6 +480,12 @@ impl Catalog for RestCatalog {
             .await
     }
 
+    async fn load_table_refs(&self, table_ident: &TableIdent) -> Result<Table> {
+        self.inner
+            .load_table_refs(&self.session_context, table_ident)
+            .await
+    }
+
     async fn drop_table(&self, table: &TableIdent) -> Result<()> {
         self.inner.drop_table(&self.session_context, table).await
     }
@@ -526,6 +533,9 @@ pub struct RestSessionCatalog {
     runtime: Runtime,
     /// Optional KMS client for encrypted tables.
     kms_client: Option<Arc<dyn KeyManagementClient>>,
+    /// Set once the server refuses a `snapshots=refs` table load; later
+    /// compact loads go straight to the full load.
+    compact_table_load_unavailable: AtomicBool,
 }
 
 impl Debug for RestSessionCatalog {
@@ -558,6 +568,7 @@ impl RestSessionCatalog {
             client,
             storage_factory,
             runtime,
+            compact_table_load_unavailable: AtomicBool::new(false),
             kms_client,
         })
     }
@@ -627,6 +638,47 @@ impl RestSessionCatalog {
                 client.http_client.disable_header_redaction(),
             )),
         }
+    }
+
+    /// Build the [`Table`] a `LoadTableResult` describes, and report whether
+    /// its response vends short-lived storage credentials.
+    async fn table_from_load_result(
+        &self,
+        table_ident: &TableIdent,
+        response: LoadTableResult,
+    ) -> Result<(Table, bool)> {
+        let vends_credentials = response
+            .storage_credentials
+            .as_ref()
+            .is_some_and(|credentials| !credentials.is_empty())
+            || response
+                .config
+                .keys()
+                .any(|key| is_short_lived_credential(key));
+
+        let file_io = self
+            .load_file_io(
+                response.metadata_location.as_deref(),
+                Some(response.config),
+                response.storage_credentials,
+            )
+            .await?;
+
+        let mut table_builder = Table::builder()
+            .identifier(table_ident.clone())
+            .file_io(file_io)
+            .metadata(response.metadata)
+            .runtime(self.runtime.clone());
+        if let Some(kms_client) = self.kms_client.clone() {
+            table_builder = table_builder.kms_client(kms_client);
+        }
+
+        let table = if let Some(metadata_location) = response.metadata_location {
+            table_builder.metadata_location(metadata_location).build()
+        } else {
+            table_builder.build()
+        }?;
+        Ok((table, vends_credentials))
     }
 
     async fn load_file_io(
@@ -1067,37 +1119,7 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        let vends_credentials = response
-            .storage_credentials
-            .as_ref()
-            .is_some_and(|credentials| !credentials.is_empty())
-            || response
-                .config
-                .keys()
-                .any(|key| is_short_lived_credential(key));
-
-        let file_io = self
-            .load_file_io(
-                response.metadata_location.as_deref(),
-                Some(response.config),
-                response.storage_credentials,
-            )
-            .await?;
-
-        let mut table_builder = Table::builder()
-            .identifier(table_ident.clone())
-            .file_io(file_io)
-            .metadata(response.metadata)
-            .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
-            table_builder = table_builder.kms_client(kms_client);
-        }
-
-        let table = if let Some(metadata_location) = response.metadata_location {
-            table_builder.metadata_location(metadata_location).build()
-        } else {
-            table_builder.build()
-        }?;
+        let (table, vends_credentials) = self.table_from_load_result(table_ident, response).await?;
 
         // A load racing a change to this table may cache the pre-change table;
         // the next load's `If-None-Match` check replaces it.
@@ -1107,6 +1129,57 @@ impl SessionCatalog for RestSessionCatalog {
                 _ => cache.invalidate(&key),
             }
         }
+        Ok(table)
+    }
+
+    /// Load a table with `snapshots=refs`.
+    ///
+    /// The request goes through the same contextual session as
+    /// [`Self::load_table`]. A server that refuses the load mode (400, 406,
+    /// 422 or 501) gets one full load instead, and this catalog stops asking.
+    /// A compact table is never cached: the table cache only holds full
+    /// metadata.
+    async fn load_table_refs(
+        &self,
+        context: &SessionContext,
+        table_ident: &TableIdent,
+    ) -> Result<Table> {
+        if self.compact_table_load_unavailable.load(Ordering::Acquire) {
+            return self.load_table(context, table_ident).await;
+        }
+        let client = &self.client;
+        let request_builder = client
+            .http_client
+            .request(Method::GET, client.table_endpoint(table_ident))
+            .query(&[("snapshots", "refs")]);
+        let request = HttpRequest::build(request_builder)?;
+        let http_response = client.query_catalog(context, request).await?;
+
+        let response = match http_response.status() {
+            StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
+            StatusCode::BAD_REQUEST
+            | StatusCode::NOT_ACCEPTABLE
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::NOT_IMPLEMENTED => {
+                self.compact_table_load_unavailable
+                    .store(true, Ordering::Release);
+                return self.load_table(context, table_ident).await;
+            }
+            StatusCode::NOT_FOUND => {
+                client.invalidate_table(context, table_ident);
+                return Err(Error::new(
+                    ErrorKind::TableNotFound,
+                    "Tried to load a table that does not exist",
+                ));
+            }
+            _ => {
+                return Err(deserialize_unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                ));
+            }
+        };
+        let (table, _) = self.table_from_load_result(table_ident, response).await?;
         Ok(table)
     }
 
@@ -1472,6 +1545,7 @@ impl RestSessionCatalogBuilder {
                 storage_factory: self.storage_factory,
                 runtime,
                 kms_client,
+                compact_table_load_unavailable: AtomicBool::new(false),
             })
         }
     }
@@ -4426,6 +4500,111 @@ mod tests {
         assert_eq!(location(load().await.unwrap()), v2);
         assert_eq!(location(load().await.unwrap()), v2);
         reuse_v2.assert_async().await;
+    }
+
+    /// A table load that matches the `snapshots` query exactly: `Some(mode)`
+    /// requires `snapshots=<mode>`, `None` requires no query at all.
+    async fn table_load_mock_with_snapshots(
+        server: &mut ServerGuard,
+        snapshots: Option<&str>,
+        status: usize,
+        etag: Option<&str>,
+    ) -> Mock {
+        let query = match snapshots {
+            Some(mode) => Matcher::UrlEncoded("snapshots".into(), mode.into()),
+            None => Matcher::Missing,
+        };
+        let mut mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_query(query)
+            .with_status(status);
+        if status == 200 {
+            mock = mock.with_body(load_table_body("v1").to_string());
+        }
+        if let Some(etag) = etag {
+            mock = mock.with_header("etag", etag);
+        }
+        mock.create_async().await
+    }
+
+    #[tokio::test]
+    async fn test_load_table_refs_requests_refs_and_never_fills_the_table_cache() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let compact =
+            table_load_mock_with_snapshots(&mut server, Some("refs"), 200, Some("\"v1\""))
+                .await
+                .expect(1);
+        // A full load after a compact one must not revalidate against it.
+        let full = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_query(Matcher::Missing)
+            .match_header("if-none-match", Matcher::Missing)
+            .with_status(200)
+            .with_body(load_table_body("v1").to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let context = SessionContext::empty();
+
+        let table = catalog
+            .load_table_refs(&context, &test_table_ident())
+            .await
+            .unwrap();
+        assert_eq!(
+            table.metadata_location(),
+            Some("s3://warehouse/v1.metadata.json")
+        );
+        catalog
+            .load_table(&context, &test_table_ident())
+            .await
+            .unwrap();
+
+        compact.assert_async().await;
+        full.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_refs_falls_back_once_when_the_mode_is_refused() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let refused = table_load_mock_with_snapshots(&mut server, Some("refs"), 400, None)
+            .await
+            .expect(1);
+        let full = table_load_mock_with_snapshots(&mut server, None, 200, None)
+            .await
+            .expect(2);
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let context = SessionContext::empty();
+
+        for _ in 0..2 {
+            catalog
+                .load_table_refs(&context, &test_table_ident())
+                .await
+                .unwrap();
+        }
+
+        refused.assert_async().await;
+        full.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_refs_reports_a_missing_table() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let _missing = table_load_mock_with_snapshots(&mut server, Some("refs"), 404, None).await;
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+
+        let err = catalog
+            .load_table_refs(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::TableNotFound);
     }
 
     #[tokio::test]
