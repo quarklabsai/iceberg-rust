@@ -167,13 +167,71 @@ pub(crate) fn deserialize_catalog_response<R: DeserializeOwned>(
     let bytes = response.body();
 
     serde_json::from_slice::<R>(bytes).map_err(|e| {
-        Error::new(
-            ErrorKind::Unexpected,
+        malformed_response_error(
             "Failed to parse response from rest catalog server",
+            bytes,
+            &e,
         )
-        .with_context("json", String::from_utf8_lossy(bytes))
-        .with_source(e)
     })
+}
+
+/// An error for a response body that did not parse, carrying only its shape.
+///
+/// Catalog responses can hold vended storage credentials and token responses
+/// hold access tokens, so neither the body nor serde's error (whose message can
+/// quote a value) is kept: only the body length and where and how parsing
+/// failed.
+pub(crate) fn malformed_response_error(
+    message: &'static str,
+    bytes: &[u8],
+    error: &serde_json::Error,
+) -> Error {
+    Error::new(ErrorKind::Unexpected, message)
+        .with_context("response_bytes", bytes.len().to_string())
+        .with_context("json_category", format!("{:?}", error.classify()))
+        .with_context("json_line", error.line().to_string())
+        .with_context("json_column", error.column().to_string())
+}
+
+/// Mark an error whose response body reports an authentication failure,
+/// without keeping the body itself.
+///
+/// Only the conventional error fields are inspected (never table metadata,
+/// config or credentials), and a fixed marker is attached, so a caller that
+/// refreshes credentials on authentication failures can still tell them
+/// apart.
+pub(crate) fn with_auth_failure_marker(error: Error, bytes: &[u8]) -> Error {
+    const MARKERS: [&str; 7] = [
+        "AuthenticationFailed",
+        "Unauthorized",
+        "Failed to authenticate",
+        "token expired",
+        "token has expired",
+        "invalid bearer token",
+        "invalid_token",
+    ];
+    let marked = |text: &str| MARKERS.iter().any(|marker| text.contains(marker));
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return error;
+    };
+    let payload = value.get("error").unwrap_or(&value);
+    let mut fields = vec![
+        payload.as_str(),
+        value.get("error_description").and_then(|v| v.as_str()),
+    ];
+    for key in ["type", "code", "message", "error_description"] {
+        fields.push(payload.get(key).and_then(|v| v.as_str()));
+    }
+    let auth = fields.into_iter().flatten().any(marked)
+        || payload
+            .get("stack")
+            .and_then(|v| v.as_array())
+            .is_some_and(|stack| stack.iter().filter_map(|v| v.as_str()).any(marked));
+    if auth {
+        error.with_context("auth_class", "AuthenticationFailed")
+    } else {
+        error
+    }
 }
 
 /// Returns true if the header may carry a secret (matched by substring, so
@@ -240,13 +298,70 @@ pub(crate) fn deserialize_unexpected_catalog_error(
     if bytes.is_empty() {
         return err;
     }
-    err.with_context("json", String::from_utf8_lossy(bytes))
+    with_auth_failure_marker(
+        err.with_context("response_bytes", bytes.len().to_string()),
+        bytes,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::RestCatalogTestFixture;
+
+    const SECRET: &str = "sv=2026-01-01&sig=do-not-log-this";
+
+    fn shown(error: &Error) -> String {
+        format!("{error} {error:?}")
+    }
+
+    #[test]
+    fn a_malformed_response_never_keeps_its_body() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Numeric {
+            count: u64,
+        }
+        let body = format!(r#"{{"count": "{SECRET}"}}"#);
+
+        let error = serde_json::from_slice::<Numeric>(body.as_bytes())
+            .map_err(|e| malformed_response_error("parse failed", body.as_bytes(), &e))
+            .unwrap_err();
+
+        let shown = shown(&error);
+        assert!(!shown.contains(SECRET), "{shown}");
+        assert!(shown.contains(&body.len().to_string()), "{shown}");
+        assert!(
+            shown.contains("Data"),
+            "the serde category is kept: {shown}"
+        );
+    }
+
+    #[test]
+    fn an_authentication_failure_keeps_only_a_fixed_marker() {
+        let body = format!(
+            r#"{{"error": {{"type": "AuthenticationFailed", "message": "token {SECRET} expired"}}}}"#
+        );
+
+        let error = with_auth_failure_marker(
+            Error::new(ErrorKind::Unexpected, "unexpected status"),
+            body.as_bytes(),
+        );
+
+        let shown = shown(&error);
+        assert!(shown.contains("AuthenticationFailed"), "{shown}");
+        assert!(!shown.contains(SECRET), "{shown}");
+    }
+
+    #[test]
+    fn other_errors_get_no_marker() {
+        let error = with_auth_failure_marker(
+            Error::new(ErrorKind::Unexpected, "unexpected status"),
+            br#"{"error": {"type": "NoSuchTableException", "message": "missing"}}"#,
+        );
+
+        assert!(!shown(&error).contains("auth_class"));
+    }
 
     #[tokio::test]
     async fn test_a_truncated_body_error_names_the_url() {
@@ -310,9 +425,10 @@ mod tests {
     }
 
     #[test]
-    fn test_unexpected_error_carries_status_headers_and_body() {
-        // Everything a user needs to diagnose an unexpected status, with the
-        // sensitive headers held back.
+    fn test_unexpected_error_carries_status_headers_and_body_size() {
+        // The status and headers diagnose an unexpected status; sensitive
+        // headers are held back, and the body is reduced to its length
+        // because server text can echo credentials.
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer leaked".parse().unwrap());
         headers.insert("x-request-id", "abc123".parse().unwrap());
@@ -330,7 +446,8 @@ mod tests {
         assert!(err.contains("418"), "{err}");
         assert!(err.contains("x-request-id"), "{err}");
         assert!(err.contains("abc123"), "{err}");
-        assert!(err.contains("nope"), "{err}");
+        assert!(err.contains("response_bytes: 17"), "{err}");
+        assert!(!err.contains("nope"), "{err}");
         assert!(!err.contains("leaked"), "{err}");
     }
 
