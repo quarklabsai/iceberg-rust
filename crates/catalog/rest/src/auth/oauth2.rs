@@ -29,7 +29,7 @@ use reqwest::header::HeaderMap;
 use tokio::sync::Mutex;
 
 use super::{AuthManager, AuthSession, HttpRequest};
-use crate::client::HttpClient;
+use crate::client::{HttpClient, malformed_response_error, with_auth_failure_marker};
 use crate::properties::{
     REST_CATALOG_PROP_AUDIENCE, REST_CATALOG_PROP_CREDENTIAL, REST_CATALOG_PROP_OAUTH2_SERVER_URI,
     REST_CATALOG_PROP_RESOURCE, REST_CATALOG_PROP_SCOPE, REST_CATALOG_PROP_TOKEN,
@@ -389,23 +389,23 @@ impl ClientCredentialsConfig {
 
         let auth_res: TokenResponse = if status == StatusCode::OK {
             Ok(serde_json::from_slice(body).map_err(|e| {
-                Error::new(
-                    ErrorKind::Unexpected,
+                malformed_response_error(
                     "Failed to parse response from rest catalog server!",
+                    body,
+                    &e,
                 )
                 .with_context("operation", "auth")
                 .with_context("url", self.token_endpoint.clone())
-                .with_context("json", String::from_utf8_lossy(body))
-                .with_source(e)
             })?)
         } else {
             let e: ErrorResponse = serde_json::from_slice(body).map_err(|e| {
-                Error::new(ErrorKind::Unexpected, "Received unexpected response")
-                    .with_context("code", status.to_string())
-                    .with_context("operation", "auth")
-                    .with_context("url", self.token_endpoint.clone())
-                    .with_context("json", String::from_utf8_lossy(body))
-                    .with_source(e)
+                with_auth_failure_marker(
+                    malformed_response_error("Received unexpected response", body, &e)
+                        .with_context("code", status.to_string())
+                        .with_context("operation", "auth")
+                        .with_context("url", self.token_endpoint.clone()),
+                    body,
+                )
             })?;
             Err(Error::from(e))
         }?;
