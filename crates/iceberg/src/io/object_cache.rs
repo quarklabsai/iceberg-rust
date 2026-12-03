@@ -136,6 +136,20 @@ impl ObjectCache {
         }
     }
 
+    /// Returns this cache serving `other`'s entries.
+    ///
+    /// Misses are still read through this cache's own `FileIO`, encryption
+    /// manager and runtime. Entries are parsed immutable files keyed by their
+    /// location and the manifest-list values they inherit, so they stay valid
+    /// for a later load of the same table.
+    pub(crate) fn sharing_entries_of(&self, other: &ObjectCache) -> Self {
+        Self {
+            cache: other.cache.clone(),
+            cache_size_bytes: other.cache_size_bytes,
+            ..self.clone()
+        }
+    }
+
     fn cache(&self) -> Option<&moka::future::Cache<CachedObjectKey, CachedItem>> {
         if self.cache_size_bytes == 0 {
             return None;
