@@ -30,6 +30,7 @@ use iceberg::io::{
     StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
+use opendal::Operator;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -216,15 +217,25 @@ impl OpenDalResolvingStorageFactory {
     }
 }
 
-#[typetag::serde]
-impl StorageFactory for OpenDalResolvingStorageFactory {
-    fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
-        Ok(Arc::new(OpenDalResolvingStorage {
+impl OpenDalResolvingStorageFactory {
+    /// Builds the resolving storage for `config` as its concrete type, for
+    /// callers that need [`OpenDalResolvingStorage::operator_for`].
+    ///
+    /// A table's configuration is [`iceberg::io::FileIO::config`].
+    pub fn build_resolving(&self, config: &StorageConfig) -> OpenDalResolvingStorage {
+        OpenDalResolvingStorage {
             config: config.clone(),
             storages: RwLock::new(HashMap::new()),
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: self.customized_credential_load.clone(),
-        }))
+        }
+    }
+}
+
+#[typetag::serde]
+impl StorageFactory for OpenDalResolvingStorageFactory {
+    fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+        Ok(Arc::new(self.build_resolving(config)))
     }
 }
 
@@ -248,6 +259,17 @@ pub struct OpenDalResolvingStorage {
 }
 
 impl OpenDalResolvingStorage {
+    /// Returns the configured OpenDAL operator for `path` and the path
+    /// relative to that operator's root.
+    ///
+    /// The operator is the one a read or write of `path` would use, including
+    /// any storage credential vended for a prefix of `path`.
+    pub fn operator_for(&self, path: &str) -> Result<(Operator, String)> {
+        let storage = self.resolve(path)?;
+        let (operator, relative) = storage.storage_for(path).create_operator(&path)?;
+        Ok((operator, relative.to_string()))
+    }
+
     /// Resolve the storage for the given path by extracting the canonical scheme and
     /// returning the cached or newly-created storage for it.
     fn resolve(&self, path: &str) -> Result<Arc<PrefixedStorage>> {
@@ -536,6 +558,28 @@ mod tests {
         for path in &paths {
             assert!(!storage.exists(path).await.unwrap(), "{path}");
         }
+    }
+
+    #[cfg(feature = "opendal-memory")]
+    #[tokio::test]
+    async fn test_operator_for_lists_what_the_storage_wrote() {
+        let (storage, paths) = storage_with_a_full_batch().await;
+
+        let (operator, relative) = storage.operator_for("memory:/table/").unwrap();
+        let mut listed: Vec<String> = operator
+            .list_with(&relative)
+            .recursive(true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.metadata().is_file())
+            .map(|entry| format!("memory:/{}", entry.path()))
+            .collect();
+        listed.sort();
+        let mut expected = paths.clone();
+        expected.sort();
+
+        assert_eq!(listed, expected);
     }
 
     #[cfg(feature = "opendal-memory")]

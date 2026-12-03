@@ -25,6 +25,8 @@ pub iceberg_storage_opendal::OpenDalStorage::S3::client_config: iceberg_storage_
 pub iceberg_storage_opendal::OpenDalStorage::S3::config: alloc::sync::Arc<opendal_service_s3::config::S3Config>
 pub iceberg_storage_opendal::OpenDalStorage::S3::customized_credential_load: core::option::Option<iceberg_storage_opendal::CustomAwsCredentialLoader>
 pub iceberg_storage_opendal::OpenDalStorage::S3::multipart_part_size: u64
+impl iceberg_storage_opendal::OpenDalStorage
+pub fn iceberg_storage_opendal::OpenDalStorage::create_operator<'a>(&self, path: &'a impl core::convert::AsRef<str>) -> iceberg::error::Result<(opendal_core::types::operator::operator::Operator, &'a str)>
 impl core::clone::Clone for iceberg_storage_opendal::OpenDalStorage
 pub fn iceberg_storage_opendal::OpenDalStorage::clone(&self) -> iceberg_storage_opendal::OpenDalStorage
 impl core::fmt::Debug for iceberg_storage_opendal::OpenDalStorage
@@ -95,6 +97,8 @@ pub fn iceberg_storage_opendal::OpenDalClientConfig::serialize<__S>(&self, __ser
 impl<'de> serde_core::de::Deserialize<'de> for iceberg_storage_opendal::OpenDalClientConfig where iceberg_storage_opendal::OpenDalClientConfig: core::default::Default
 pub fn iceberg_storage_opendal::OpenDalClientConfig::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg_storage_opendal::OpenDalResolvingStorage
+impl iceberg_storage_opendal::OpenDalResolvingStorage
+pub fn iceberg_storage_opendal::OpenDalResolvingStorage::operator_for(&self, path: &str) -> iceberg::error::Result<(opendal_core::types::operator::operator::Operator, alloc::string::String)>
 impl core::fmt::Debug for iceberg_storage_opendal::OpenDalResolvingStorage
 pub fn iceberg_storage_opendal::OpenDalResolvingStorage::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl iceberg::io::storage::Storage for iceberg_storage_opendal::OpenDalResolvingStorage
@@ -114,6 +118,8 @@ pub fn iceberg_storage_opendal::OpenDalResolvingStorage::serialize<__S>(&self, _
 impl<'de> serde_core::de::Deserialize<'de> for iceberg_storage_opendal::OpenDalResolvingStorage
 pub fn iceberg_storage_opendal::OpenDalResolvingStorage::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg_storage_opendal::OpenDalResolvingStorageFactory
+impl iceberg_storage_opendal::OpenDalResolvingStorageFactory
+pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::build_resolving(&self, config: &iceberg::io::storage::config::StorageConfig) -> iceberg_storage_opendal::OpenDalResolvingStorage
 impl iceberg_storage_opendal::OpenDalResolvingStorageFactory
 pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::new() -> Self
 pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::with_s3_credential_loader(self, loader: iceberg_storage_opendal::CustomAwsCredentialLoader) -> Self

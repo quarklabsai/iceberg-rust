@@ -462,11 +462,12 @@ impl OpenDalStorage {
     ///
     /// * An [`opendal::Operator`] instance used to operate on file.
     /// * Relative path to the root uri of [`opendal::Operator`].
+    ///
+    /// The operator carries the same configuration and credentials this
+    /// storage uses, so callers can reach OpenDAL features that [`Storage`]
+    /// does not cover, such as listing a table location or choosing a writer.
     #[allow(unreachable_code, unused_variables)]
-    pub(crate) fn create_operator<'a>(
-        &self,
-        path: &'a impl AsRef<str>,
-    ) -> Result<(Operator, &'a str)> {
+    pub fn create_operator<'a>(&self, path: &'a impl AsRef<str>) -> Result<(Operator, &'a str)> {
         let path = path.as_ref();
         let (operator, relative_path): (Operator, &str) = match self {
             #[cfg(feature = "opendal-memory")]
