@@ -196,6 +196,15 @@ impl TableBuilder {
     }
 }
 
+/// A handle to one table's cache of parsed manifest lists and manifests.
+///
+/// Obtained from [`Table::shared_object_cache`] and attached to a later load
+/// of the same table with [`Table::with_shared_object_cache`], so repeated
+/// loads of a table that gains a manifest per append do not re-read and
+/// re-parse the manifests they already have.
+#[derive(Debug, Clone)]
+pub struct SharedObjectCache(Arc<ObjectCache>);
+
 /// Table represents a table in the catalog.
 #[derive(Debug, Clone)]
 pub struct Table {
@@ -229,6 +238,25 @@ impl Table {
     pub fn with_runtime(mut self, runtime: Runtime) -> Self {
         self.object_cache = Arc::new(self.object_cache.with_runtime(runtime.clone()));
         self.runtime = runtime;
+        self
+    }
+
+    /// Returns a handle to this table's cache of parsed manifest lists and
+    /// manifests, for [`Table::with_shared_object_cache`] on a later load.
+    pub fn shared_object_cache(&self) -> SharedObjectCache {
+        SharedObjectCache(self.object_cache.clone())
+    }
+
+    /// Serves manifest lists and manifests from `shared`, reading any file it
+    /// does not hold through this table's own `FileIO`.
+    ///
+    /// Only use a handle from an earlier load of the same table. The table's
+    /// metadata, current snapshot and `FileIO` are untouched: a freshly loaded
+    /// table keeps its freshly loaded snapshot and only skips re-reading files
+    /// it already parsed. Iceberg never rewrites a manifest list or manifest
+    /// in place, so a shared entry cannot go stale.
+    pub fn with_shared_object_cache(mut self, shared: &SharedObjectCache) -> Self {
+        self.object_cache = Arc::new(self.object_cache.sharing_entries_of(&shared.0));
         self
     }
 
@@ -568,6 +596,50 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&manifest_list, &from_cache));
+    }
+
+    /// A table rebuilt from the same metadata starts with an empty cache; with
+    /// the first load's shared cache attached it is served from that cache.
+    #[tokio::test]
+    async fn test_shared_object_cache_serves_a_later_load_of_the_same_table() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let first = fixture.table.clone();
+        let snapshot = first.metadata().current_snapshot().unwrap().clone();
+        let manifest_list = first
+            .object_cache()
+            .get_manifest_list(&snapshot, &first.metadata_ref())
+            .await
+            .unwrap();
+
+        let reload = || {
+            Table::builder()
+                .metadata(first.metadata().clone())
+                .identifier(first.identifier().clone())
+                .file_io(first.file_io().clone())
+                .runtime(first.runtime().clone())
+                .build()
+                .unwrap()
+        };
+        let shared = reload().with_shared_object_cache(&first.shared_object_cache());
+
+        // With the file gone only a cache hit can answer.
+        fs::remove_file(snapshot.manifest_list()).unwrap();
+        let from_cache = shared
+            .object_cache()
+            .get_manifest_list(&snapshot, &shared.metadata_ref())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&manifest_list, &from_cache));
+
+        let cold = reload();
+        assert!(
+            cold.object_cache()
+                .get_manifest_list(&snapshot, &cold.metadata_ref())
+                .await
+                .is_err(),
+            "a reload without the shared cache must read the file"
+        );
     }
 
     fn make_kms() -> Arc<dyn KeyManagementClient> {
