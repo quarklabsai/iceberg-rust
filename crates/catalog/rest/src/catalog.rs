@@ -22,6 +22,7 @@ use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
@@ -516,6 +517,76 @@ impl Catalog for RestCatalog {
 
     async fn update_table(&self, commit: TableCommit) -> Result<Table> {
         self.inner.update_table(&self.session_context, commit).await
+    }
+}
+
+/// Tracing target for [`UpdateTableTiming`]. Enable it at DEBUG to time
+/// `update_table` phases.
+const UPDATE_TIMING_TARGET: &str = "iceberg_catalog_rest::update_timing";
+
+/// Wall time of one `update_table` call, split by phase, emitted once at
+/// DEBUG under [`UPDATE_TIMING_TARGET`] when the guard drops, also when the
+/// call fails or its future is cancelled.
+///
+/// With the target disabled no clock is read. Only numbers are recorded:
+/// never the request, response, URL, headers or metadata. A phase that did
+/// not finish is absent rather than zero.
+#[derive(Default)]
+struct UpdateTableTiming {
+    started: Option<Instant>,
+    request_build_ms: Option<f64>,
+    request_ms: Option<f64>,
+    decode_ms: Option<f64>,
+    file_io_ms: Option<f64>,
+    table_build_ms: Option<f64>,
+    http_status: Option<u16>,
+    response_bytes: Option<u64>,
+    succeeded: bool,
+}
+
+impl UpdateTableTiming {
+    fn start() -> Self {
+        Self::with_enabled(tracing::enabled!(
+            target: UPDATE_TIMING_TARGET,
+            tracing::Level::DEBUG
+        ))
+    }
+
+    fn with_enabled(enabled: bool) -> Self {
+        Self {
+            started: enabled.then(Instant::now),
+            ..Self::default()
+        }
+    }
+
+    /// Start a phase; `None` when timing is off.
+    fn phase(&self) -> Option<Instant> {
+        self.started.map(|_| Instant::now())
+    }
+
+    fn elapsed_ms(phase: Option<Instant>) -> Option<f64> {
+        phase.map(|started| started.elapsed().as_secs_f64() * 1000.0)
+    }
+}
+
+impl Drop for UpdateTableTiming {
+    fn drop(&mut self) {
+        let Some(started) = self.started else {
+            return;
+        };
+        tracing::debug!(
+            target: UPDATE_TIMING_TARGET,
+            request_build_ms = self.request_build_ms,
+            request_ms = self.request_ms,
+            decode_ms = self.decode_ms,
+            file_io_ms = self.file_io_ms,
+            table_build_ms = self.table_build_ms,
+            http_status = self.http_status,
+            response_bytes = self.response_bytes,
+            succeeded = self.succeeded,
+            total_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "update_table timing"
+        );
     }
 }
 
@@ -1329,7 +1400,9 @@ impl SessionCatalog for RestSessionCatalog {
         mut commit: TableCommit,
     ) -> Result<Table> {
         let client = &self.client;
+        let mut timing = UpdateTableTiming::start();
 
+        let phase = timing.phase();
         let request = HttpRequest::build(
             client
                 .http_client
@@ -1340,12 +1413,22 @@ impl SessionCatalog for RestSessionCatalog {
                     updates: commit.take_updates(),
                 }),
         )?;
+        timing.request_build_ms = UpdateTableTiming::elapsed_ms(phase);
 
         client.invalidate_table(context, commit.identifier());
+        let phase = timing.phase();
         let http_response = client.query_catalog(context, request).await?;
+        timing.request_ms = UpdateTableTiming::elapsed_ms(phase);
+        timing.http_status = Some(http_response.status().as_u16());
+        timing.response_bytes = Some(http_response.body().len() as u64);
 
         let response: CommitTableResponse = match http_response.status() {
-            StatusCode::OK => deserialize_catalog_response(http_response)?,
+            StatusCode::OK => {
+                let phase = timing.phase();
+                let response = deserialize_catalog_response(http_response)?;
+                timing.decode_ms = UpdateTableTiming::elapsed_ms(phase);
+                response
+            }
             StatusCode::NOT_FOUND => {
                 return Err(Error::new(
                     ErrorKind::TableNotFound,
@@ -1385,10 +1468,13 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
+        let phase = timing.phase();
         let file_io = self
             .load_file_io(Some(&response.metadata_location), None, None)
             .await?;
+        timing.file_io_ms = UpdateTableTiming::elapsed_ms(phase);
 
+        let phase = timing.phase();
         let mut table_builder = Table::builder()
             .identifier(commit.identifier().clone())
             .file_io(file_io)
@@ -1398,7 +1484,10 @@ impl SessionCatalog for RestSessionCatalog {
         if let Some(kms_client) = self.kms_client.clone() {
             table_builder = table_builder.kms_client(kms_client);
         }
-        table_builder.build()
+        let table = table_builder.build()?;
+        timing.table_build_ms = UpdateTableTiming::elapsed_ms(phase);
+        timing.succeeded = true;
+        Ok(table)
     }
 }
 
@@ -4605,6 +4694,26 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::TableNotFound);
+    }
+
+    #[test]
+    fn test_update_timing_reads_no_clock_when_disabled() {
+        let timing = UpdateTableTiming::with_enabled(false);
+        assert!(timing.started.is_none());
+        assert!(timing.phase().is_none());
+        assert_eq!(UpdateTableTiming::elapsed_ms(timing.phase()), None);
+    }
+
+    #[test]
+    fn test_update_timing_measures_phases_when_enabled() {
+        let timing = UpdateTableTiming::with_enabled(true);
+        let phase = timing.phase();
+        std::thread::sleep(Duration::from_millis(2));
+        let elapsed = UpdateTableTiming::elapsed_ms(phase).unwrap();
+        assert!(elapsed >= 2.0, "{elapsed}");
+        // An unfinished phase stays absent, not zero.
+        assert_eq!(timing.decode_ms, None);
+        assert!(!timing.succeeded);
     }
 
     #[tokio::test]
