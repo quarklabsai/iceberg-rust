@@ -338,6 +338,16 @@ impl TableMetadata {
         })
     }
 
+    /// Returns every snapshot reference (branches and tags) by name.
+    ///
+    /// Maintenance needs the whole set: snapshot expiry must keep every
+    /// referenced snapshot, and a reference can only be found by name through
+    /// [`Self::snapshot_for_ref`].
+    #[inline]
+    pub fn refs(&self) -> impl ExactSizeIterator<Item = (&String, &SnapshotReference)> {
+        self.refs.iter()
+    }
+
     /// Return all sort orders.
     #[inline]
     pub fn sort_orders_iter(&self) -> impl ExactSizeIterator<Item = &SortOrderRef> {
@@ -3412,6 +3422,22 @@ mod tests {
             serde_json::from_value::<TableMetadata>(written).unwrap(),
             metadata
         );
+    }
+
+    #[test]
+    fn test_refs_lists_every_branch_and_tag() {
+        let json =
+            fs::read_to_string("testdata/table_metadata/TableMetadataV1WithRefs.json").unwrap();
+        let metadata: TableMetadata = serde_json::from_str(&json).unwrap();
+
+        let mut refs: Vec<(&str, bool)> = metadata
+            .refs()
+            .map(|(name, reference)| (name.as_str(), reference.is_branch()))
+            .collect();
+        refs.sort_unstable();
+
+        assert_eq!(refs, vec![("b1", true), ("main", true), ("t1", false)]);
+        assert_eq!(metadata.refs().len(), metadata.refs.len());
     }
 
     #[test]
