@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use iceberg::io::{
     ADLS_ACCOUNT_KEY, ADLS_ACCOUNT_NAME, ADLS_AUTHORITY_HOST, ADLS_CLIENT_ID, ADLS_CLIENT_SECRET,
@@ -26,6 +27,9 @@ use iceberg::io::{
 use iceberg::{Error, ErrorKind, Result};
 use opendal::Configurator;
 use opendal::services::AzdlsConfig;
+pub use reqsign_azure_storage::Credential as AzureCredential;
+use reqsign_azure_storage::{DefaultCredentialProvider, StaticCredentialProvider};
+use reqsign_core::{ProvideCredential, ProvideCredentialChain, ProvideCredentialDyn};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -91,11 +95,12 @@ pub(crate) fn azdls_config_parse(mut properties: HashMap<String, String>) -> Res
 pub(crate) fn azdls_create_operator<'a>(
     absolute_path: &'a str,
     config: &AzdlsConfig,
+    customized_credential_load: &Option<CustomAzureCredentialLoader>,
 ) -> Result<(opendal::Operator, &'a str)> {
     let path = absolute_path.parse::<AzureStoragePath>()?;
     match_path_with_config(&path, config)?;
 
-    let op = azdls_config_build(config, &path)?;
+    let op = azdls_config_build(config, &path, customized_credential_load)?;
 
     // Paths to files in ADLS tend to be written in fully qualified form,
     // including their filesystem and account name.
@@ -191,7 +196,11 @@ pub(crate) fn match_path_with_config(path: &AzureStoragePath, config: &AzdlsConf
     Ok(())
 }
 
-fn azdls_config_build(config: &AzdlsConfig, path: &AzureStoragePath) -> Result<opendal::Operator> {
+fn azdls_config_build(
+    config: &AzdlsConfig,
+    path: &AzureStoragePath,
+    customized_credential_load: &Option<CustomAzureCredentialLoader>,
+) -> Result<opendal::Operator> {
     let mut builder = config.clone().into_builder();
 
     if config.endpoint.is_none() {
@@ -199,8 +208,71 @@ fn azdls_config_build(config: &AzdlsConfig, path: &AzureStoragePath) -> Result<o
         builder = builder.endpoint(&path.as_endpoint());
     }
     builder = builder.filesystem(&path.filesystem);
+    if let Some(loader) = customized_credential_load {
+        builder = builder.credential_provider_chain(azdls_credential_chain(config, path, loader));
+    }
 
     opendal::Operator::new(builder).map_err(from_opendal_error)
+}
+
+/// The credential chain used with a custom Azure credential loader.
+///
+/// `AzdlsBuilder::credential_provider_chain` replaces the builder's whole
+/// chain, so the static credentials the configuration carries are put back in
+/// front: a vended SAS token, then a shared key, then the custom loader, then
+/// reqsign's default chain. Unlike the S3 loader, a custom Azure loader
+/// therefore never hides a credential vended for the table.
+fn azdls_credential_chain(
+    config: &AzdlsConfig,
+    path: &AzureStoragePath,
+    loader: &CustomAzureCredentialLoader,
+) -> ProvideCredentialChain<AzureCredential> {
+    let mut chain = ProvideCredentialChain::new();
+    if let Some(sas_token) = config.sas_token.as_deref() {
+        chain = chain.push(StaticCredentialProvider::new_sas_token(sas_token));
+    }
+    if let Some(account_key) = config.account_key.as_deref() {
+        let account_name = config.account_name.as_deref().unwrap_or(&path.account_name);
+        chain = chain.push(StaticCredentialProvider::new_shared_key(
+            account_name,
+            account_key,
+        ));
+    }
+    chain
+        .push(Arc::clone(&loader.0))
+        .push(DefaultCredentialProvider::new())
+}
+
+/// Custom Azure credential loader.
+///
+/// Wraps any [`ProvideCredential`] implementation for use with the Azure Data
+/// Lake Storage backend, for example a managed identity endpoint the default
+/// chain does not know. Credentials the configuration carries (a SAS token or
+/// an account key) are still tried first.
+pub struct CustomAzureCredentialLoader(Arc<dyn ProvideCredentialDyn<Credential = AzureCredential>>);
+
+impl Clone for CustomAzureCredentialLoader {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for CustomAzureCredentialLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomAzureCredentialLoader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CustomAzureCredentialLoader {
+    /// Create a new custom Azure credential loader from any
+    /// [`ProvideCredential`] implementation.
+    pub fn new(provider: impl ProvideCredential<Credential = AzureCredential> + 'static) -> Self {
+        Self(Arc::new(provider)
+            as Arc<
+                dyn ProvideCredentialDyn<Credential = AzureCredential>,
+            >)
+    }
 }
 
 /// Represents a fully qualified path to blob/ file in Azure Storage.
@@ -326,8 +398,102 @@ mod tests {
     use std::collections::HashMap;
 
     use opendal::services::AzdlsConfig;
+    use reqsign_core::{Context, ProvideCredential, ProvideCredentialChain};
 
-    use super::{AzureStoragePath, AzureStorageScheme, azdls_config_parse, azdls_create_operator};
+    use super::{
+        AzureCredential, AzureStoragePath, AzureStorageScheme, CustomAzureCredentialLoader,
+        azdls_config_parse, azdls_create_operator, azdls_credential_chain,
+    };
+
+    /// Returns a fixed bearer token, so a test can see whether the chain
+    /// reached the custom loader.
+    #[derive(Debug)]
+    struct FixedBearerLoader;
+
+    impl ProvideCredential for FixedBearerLoader {
+        type Credential = AzureCredential;
+
+        async fn provide_credential(
+            &self,
+            _ctx: &Context,
+        ) -> reqsign_core::Result<Option<AzureCredential>> {
+            Ok(Some(AzureCredential::BearerToken {
+                token: "from-custom-loader".to_string(),
+                expires_in: None,
+            }))
+        }
+    }
+
+    async fn first_credential(chain: ProvideCredentialChain<AzureCredential>) -> AzureCredential {
+        chain
+            .provide_credential(&Context::new())
+            .await
+            .unwrap()
+            .expect("the chain produced no credential")
+    }
+
+    fn test_path() -> AzureStoragePath {
+        "abfss://fs@pathaccount.dfs.core.windows.net/table"
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_custom_loader_used_without_static_credentials() {
+        let loader = CustomAzureCredentialLoader::new(FixedBearerLoader);
+        let chain = azdls_credential_chain(&AzdlsConfig::default(), &test_path(), &loader);
+
+        match first_credential(chain).await {
+            AzureCredential::BearerToken { token, .. } => assert_eq!(token, "from-custom-loader"),
+            other => panic!("expected the custom bearer token, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vended_sas_token_wins_over_custom_loader() {
+        let loader = CustomAzureCredentialLoader::new(FixedBearerLoader);
+        let config = AzdlsConfig {
+            sas_token: Some("sv=vended".to_string()),
+            account_key: Some("a2V5".to_string()),
+            ..Default::default()
+        };
+        let chain = azdls_credential_chain(&config, &test_path(), &loader);
+
+        match first_credential(chain).await {
+            AzureCredential::SasToken { token, .. } => assert_eq!(token, "sv=vended"),
+            other => panic!("expected the vended SAS token, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shared_key_takes_account_from_path_when_config_has_none() {
+        let loader = CustomAzureCredentialLoader::new(FixedBearerLoader);
+        let config = AzdlsConfig {
+            account_key: Some("a2V5".to_string()),
+            ..Default::default()
+        };
+        let chain = azdls_credential_chain(&config, &test_path(), &loader);
+
+        match first_credential(chain).await {
+            AzureCredential::SharedKey { account_name, .. } => {
+                assert_eq!(account_name, "pathaccount")
+            }
+            other => panic!("expected a shared key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_create_operator_with_custom_loader() {
+        let config = azdls_config_parse(HashMap::new()).unwrap();
+        let loader = Some(CustomAzureCredentialLoader::new(FixedBearerLoader));
+        let (_, relative) = azdls_create_operator(
+            "abfss://fs@pathaccount.dfs.core.windows.net/table/data.parquet",
+            &config,
+            &loader,
+        )
+        .unwrap();
+        assert_eq!(relative, "table/data.parquet");
+    }
 
     #[test]
     fn test_azdls_config_parse() {
@@ -482,7 +648,7 @@ mod tests {
         ];
 
         for (name, input, expected) in test_cases {
-            let result = azdls_create_operator(input.0, &input.1);
+            let result = azdls_create_operator(input.0, &input.1, &None);
             match expected {
                 Some((expected_filesystem, expected_path)) => {
                     assert!(result.is_ok(), "Test case {name} failed: {result:?}");

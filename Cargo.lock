@@ -3077,6 +3077,7 @@ dependencies = [
  "iceberg_test_utils",
  "opendal",
  "reqsign-aws-v4",
+ "reqsign-azure-storage",
  "reqsign-core",
  "reqwest",
  "rstest",

@@ -1,10 +1,12 @@
 pub mod iceberg_storage_opendal
 pub use iceberg_storage_opendal::AwsCredential
+pub use iceberg_storage_opendal::AzureCredential
 pub use iceberg_storage_opendal::ProvideCredential
 pub enum iceberg_storage_opendal::OpenDalStorage
 pub iceberg_storage_opendal::OpenDalStorage::Azdls
 pub iceberg_storage_opendal::OpenDalStorage::Azdls::client_config: iceberg_storage_opendal::OpenDalClientConfig
 pub iceberg_storage_opendal::OpenDalStorage::Azdls::config: alloc::sync::Arc<opendal_service_azdls::config::AzdlsConfig>
+pub iceberg_storage_opendal::OpenDalStorage::Azdls::customized_credential_load: core::option::Option<iceberg_storage_opendal::CustomAzureCredentialLoader>
 pub iceberg_storage_opendal::OpenDalStorage::Gcs
 pub iceberg_storage_opendal::OpenDalStorage::Gcs::client_config: iceberg_storage_opendal::OpenDalClientConfig
 pub iceberg_storage_opendal::OpenDalStorage::Gcs::config: alloc::sync::Arc<opendal_service_gcs::config::GcsConfig>
@@ -49,6 +51,7 @@ impl<'de> serde_core::de::Deserialize<'de> for iceberg_storage_opendal::OpenDalS
 pub fn iceberg_storage_opendal::OpenDalStorage::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub enum iceberg_storage_opendal::OpenDalStorageFactory
 pub iceberg_storage_opendal::OpenDalStorageFactory::Azdls
+pub iceberg_storage_opendal::OpenDalStorageFactory::Azdls::customized_credential_load: core::option::Option<iceberg_storage_opendal::CustomAzureCredentialLoader>
 pub iceberg_storage_opendal::OpenDalStorageFactory::Fs
 pub iceberg_storage_opendal::OpenDalStorageFactory::Gcs
 pub iceberg_storage_opendal::OpenDalStorageFactory::HdfsNative
@@ -74,6 +77,13 @@ impl core::clone::Clone for iceberg_storage_opendal::CustomAwsCredentialLoader
 pub fn iceberg_storage_opendal::CustomAwsCredentialLoader::clone(&self) -> Self
 impl core::fmt::Debug for iceberg_storage_opendal::CustomAwsCredentialLoader
 pub fn iceberg_storage_opendal::CustomAwsCredentialLoader::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct iceberg_storage_opendal::CustomAzureCredentialLoader(_)
+impl iceberg_storage_opendal::CustomAzureCredentialLoader
+pub fn iceberg_storage_opendal::CustomAzureCredentialLoader::new(provider: impl reqsign_core::api::ProvideCredential<Credential = reqsign_azure_storage::credential::Credential> + 'static) -> Self
+impl core::clone::Clone for iceberg_storage_opendal::CustomAzureCredentialLoader
+pub fn iceberg_storage_opendal::CustomAzureCredentialLoader::clone(&self) -> Self
+impl core::fmt::Debug for iceberg_storage_opendal::CustomAzureCredentialLoader
+pub fn iceberg_storage_opendal::CustomAzureCredentialLoader::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg_storage_opendal::HdfsNativeStorage
 impl core::clone::Clone for iceberg_storage_opendal::HdfsNativeStorage
 pub fn iceberg_storage_opendal::HdfsNativeStorage::clone(&self) -> iceberg_storage_opendal::HdfsNativeStorage
@@ -122,6 +132,7 @@ impl iceberg_storage_opendal::OpenDalResolvingStorageFactory
 pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::build_resolving(&self, config: &iceberg::io::storage::config::StorageConfig) -> iceberg_storage_opendal::OpenDalResolvingStorage
 impl iceberg_storage_opendal::OpenDalResolvingStorageFactory
 pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::new() -> Self
+pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::with_azdls_credential_loader(self, loader: iceberg_storage_opendal::CustomAzureCredentialLoader) -> Self
 pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::with_s3_credential_loader(self, loader: iceberg_storage_opendal::CustomAwsCredentialLoader) -> Self
 impl core::clone::Clone for iceberg_storage_opendal::OpenDalResolvingStorageFactory
 pub fn iceberg_storage_opendal::OpenDalResolvingStorageFactory::clone(&self) -> iceberg_storage_opendal::OpenDalResolvingStorageFactory
