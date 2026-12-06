@@ -746,6 +746,19 @@ impl RestSessionCatalog {
                 response.storage_credentials,
             )
             .await?;
+        // Storage is resolved lazily, so a metadata location this catalog's
+        // storage factory cannot resolve would otherwise surface only on the
+        // first read. Resolving it here does no I/O. The location is server
+        // data, so the error does not carry it.
+        if let Some(location) = response.metadata_location.as_deref() {
+            file_io.new_input(location).map_err(|error| {
+                Error::new(
+                    error.kind(),
+                    "Failed to construct table storage from catalog response",
+                )
+                .with_retryable(error.retryable())
+            })?;
+        }
 
         let mut table_builder = Table::builder()
             .identifier(table_ident.clone())
