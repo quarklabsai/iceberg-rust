@@ -711,6 +711,18 @@ impl RestSessionCatalog {
         }
     }
 
+    /// Records that this server cannot serve compact table loads, then loads
+    /// `table_ident` in full. Later compact loads go straight to a full load.
+    async fn fall_back_to_full_load(
+        &self,
+        context: &SessionContext,
+        table_ident: &TableIdent,
+    ) -> Result<Table> {
+        self.compact_table_load_unavailable
+            .store(true, Ordering::Release);
+        self.load_table(context, table_ident).await
+    }
+
     /// Build the [`Table`] a `LoadTableResult` describes, and report whether
     /// its response vends short-lived storage credentials.
     async fn table_from_load_result(
@@ -1227,14 +1239,20 @@ impl SessionCatalog for RestSessionCatalog {
         let http_response = client.query_catalog(context, request).await?;
 
         let response = match http_response.status() {
-            StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
+            StatusCode::OK => {
+                match deserialize_catalog_response::<LoadTableResult>(http_response) {
+                    Ok(response) => response,
+                    // A server that cannot produce compact metadata it can
+                    // parse back is treated as not supporting it. The error is
+                    // built from server data, so it is not kept.
+                    Err(_) => return self.fall_back_to_full_load(context, table_ident).await,
+                }
+            }
             StatusCode::BAD_REQUEST
             | StatusCode::NOT_ACCEPTABLE
             | StatusCode::UNPROCESSABLE_ENTITY
             | StatusCode::NOT_IMPLEMENTED => {
-                self.compact_table_load_unavailable
-                    .store(true, Ordering::Release);
-                return self.load_table(context, table_ident).await;
+                return self.fall_back_to_full_load(context, table_ident).await;
             }
             StatusCode::NOT_FOUND => {
                 client.invalidate_table(context, table_ident);
@@ -1250,8 +1268,12 @@ impl SessionCatalog for RestSessionCatalog {
                 ));
             }
         };
-        let (table, _) = self.table_from_load_result(table_ident, response).await?;
-        Ok(table)
+        match self.table_from_load_result(table_ident, response).await {
+            Ok((table, _)) => Ok(table),
+            // Storage the compact response describes but cannot be built
+            // from, such as a malformed storage URI, is retried in full.
+            Err(_) => self.fall_back_to_full_load(context, table_ident).await,
+        }
     }
 
     /// Drop a table from the catalog.
@@ -4677,6 +4699,36 @@ mod tests {
         }
 
         refused.assert_async().await;
+        full.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_refs_falls_back_once_when_the_compact_body_is_malformed() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let malformed = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_query(Matcher::UrlEncoded("snapshots".into(), "refs".into()))
+            .with_status(200)
+            .with_body(r#"{"metadata": "not table metadata"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let full = table_load_mock_with_snapshots(&mut server, None, 200, None)
+            .await
+            .expect(2);
+        let catalog =
+            session_catalog(RestCatalogTestFixture::builder().uri(server.url()).build()).await;
+        let context = SessionContext::empty();
+
+        for _ in 0..2 {
+            catalog
+                .load_table_refs(&context, &test_table_ident())
+                .await
+                .unwrap();
+        }
+
+        malformed.assert_async().await;
         full.assert_async().await;
     }
 
