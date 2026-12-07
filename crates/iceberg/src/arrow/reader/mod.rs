@@ -34,6 +34,7 @@ const DEFAULT_RANGE_FETCH_CONCURRENCY: usize = 10;
 /// Matches DataFusion's default `ParquetOptions::metadata_size_hint`.
 const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
+mod batch_predicate;
 mod file_reader;
 mod options;
 mod pipeline;
@@ -42,6 +43,7 @@ mod predicate_visitor;
 mod projection;
 mod row_filter;
 mod row_lineage;
+pub(crate) use batch_predicate::rows_matching;
 pub use file_reader::ArrowFileReader;
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
 use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};

@@ -282,8 +282,21 @@ impl core::fmt::Debug for iceberg::cow_rewrite::CowRewriteStats
 pub fn iceberg::cow_rewrite::CowRewriteStats::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for iceberg::cow_rewrite::CowRewriteStats
 impl core::marker::StructuralPartialEq for iceberg::cow_rewrite::CowRewriteStats
+pub struct iceberg::cow_rewrite::DeleteMatchingRows
+impl iceberg::cow_rewrite::DeleteMatchingRows
+pub fn iceberg::cow_rewrite::DeleteMatchingRows::new(predicate: iceberg::expr::BoundPredicate) -> Self
+impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::DeleteMatchingRows
+pub fn iceberg::cow_rewrite::DeleteMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
+pub struct iceberg::cow_rewrite::PreparedDelete
+pub iceberg::cow_rewrite::PreparedDelete::base_snapshot_id: core::option::Option<i64>
+pub iceberg::cow_rewrite::PreparedDelete::rewrite: iceberg::cow_rewrite::CowRewriteResult
+impl core::fmt::Debug for iceberg::cow_rewrite::PreparedDelete
+pub fn iceberg::cow_rewrite::PreparedDelete::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait iceberg::cow_rewrite::CowBatchRewriter: core::marker::Send + core::marker::Sync
 pub fn iceberg::cow_rewrite::CowBatchRewriter::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
+impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::DeleteMatchingRows
+pub fn iceberg::cow_rewrite::DeleteMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
+pub async fn iceberg::cow_rewrite::prepare_delete(table: &iceberg::table::Table, predicate: iceberg::expr::Predicate) -> iceberg::Result<iceberg::cow_rewrite::PreparedDelete>
 pub mod iceberg::delete_vector
 pub struct iceberg::delete_vector::DeleteVector
 impl iceberg::delete_vector::DeleteVector
