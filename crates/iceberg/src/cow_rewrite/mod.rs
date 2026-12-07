@@ -69,6 +69,7 @@
 //! # }
 //! ```
 
+mod delete;
 mod plan;
 mod rewriter;
 pub(crate) mod writer;
@@ -76,6 +77,7 @@ pub(crate) mod writer;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+pub use delete::{DeleteMatchingRows, PreparedDelete, prepare_delete};
 use futures::TryStreamExt;
 pub use plan::CowRewriteFile;
 pub use rewriter::{CowBatchRewrite, CowBatchRewriter};
