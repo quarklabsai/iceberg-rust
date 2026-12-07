@@ -231,6 +231,19 @@ pub fn iceberg::compression::CompressionCodec::serialize<S: serde_core::ser::Ser
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::compression::CompressionCodec
 pub fn iceberg::compression::CompressionCodec::deserialize<D: serde_core::de::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 pub mod iceberg::cow_rewrite
+pub struct iceberg::cow_rewrite::Assignment
+pub iceberg::cow_rewrite::Assignment::field_id: i32
+pub iceberg::cow_rewrite::Assignment::value: core::option::Option<iceberg::spec::Datum>
+impl iceberg::cow_rewrite::Assignment
+pub fn iceberg::cow_rewrite::Assignment::set(field_id: i32, value: iceberg::spec::Datum) -> Self
+pub fn iceberg::cow_rewrite::Assignment::set_null(field_id: i32) -> Self
+impl core::clone::Clone for iceberg::cow_rewrite::Assignment
+pub fn iceberg::cow_rewrite::Assignment::clone(&self) -> iceberg::cow_rewrite::Assignment
+impl core::cmp::PartialEq for iceberg::cow_rewrite::Assignment
+pub fn iceberg::cow_rewrite::Assignment::eq(&self, other: &iceberg::cow_rewrite::Assignment) -> bool
+impl core::fmt::Debug for iceberg::cow_rewrite::Assignment
+pub fn iceberg::cow_rewrite::Assignment::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for iceberg::cow_rewrite::Assignment
 pub struct iceberg::cow_rewrite::CowBatchRewrite
 pub iceberg::cow_rewrite::CowBatchRewrite::changed: bool
 pub iceberg::cow_rewrite::CowBatchRewrite::output: core::option::Option<arrow_array::record_batch::RecordBatch>
@@ -287,16 +300,22 @@ impl iceberg::cow_rewrite::DeleteMatchingRows
 pub fn iceberg::cow_rewrite::DeleteMatchingRows::new(predicate: iceberg::expr::BoundPredicate) -> Self
 impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::DeleteMatchingRows
 pub fn iceberg::cow_rewrite::DeleteMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
-pub struct iceberg::cow_rewrite::PreparedDelete
-pub iceberg::cow_rewrite::PreparedDelete::base_snapshot_id: core::option::Option<i64>
-pub iceberg::cow_rewrite::PreparedDelete::rewrite: iceberg::cow_rewrite::CowRewriteResult
-impl core::fmt::Debug for iceberg::cow_rewrite::PreparedDelete
-pub fn iceberg::cow_rewrite::PreparedDelete::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct iceberg::cow_rewrite::PreparedRewrite
+pub iceberg::cow_rewrite::PreparedRewrite::base_snapshot_id: core::option::Option<i64>
+pub iceberg::cow_rewrite::PreparedRewrite::rewrite: iceberg::cow_rewrite::CowRewriteResult
+impl core::fmt::Debug for iceberg::cow_rewrite::PreparedRewrite
+pub fn iceberg::cow_rewrite::PreparedRewrite::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct iceberg::cow_rewrite::UpdateMatchingRows
+impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::UpdateMatchingRows
+pub fn iceberg::cow_rewrite::UpdateMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
 pub trait iceberg::cow_rewrite::CowBatchRewriter: core::marker::Send + core::marker::Sync
 pub fn iceberg::cow_rewrite::CowBatchRewriter::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
 impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::DeleteMatchingRows
 pub fn iceberg::cow_rewrite::DeleteMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
-pub async fn iceberg::cow_rewrite::prepare_delete(table: &iceberg::table::Table, predicate: iceberg::expr::Predicate) -> iceberg::Result<iceberg::cow_rewrite::PreparedDelete>
+impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::UpdateMatchingRows
+pub fn iceberg::cow_rewrite::UpdateMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
+pub async fn iceberg::cow_rewrite::prepare_delete(table: &iceberg::table::Table, predicate: iceberg::expr::Predicate) -> iceberg::Result<iceberg::cow_rewrite::PreparedRewrite>
+pub async fn iceberg::cow_rewrite::prepare_update(table: &iceberg::table::Table, predicate: iceberg::expr::Predicate, assignments: &[iceberg::cow_rewrite::Assignment]) -> iceberg::Result<iceberg::cow_rewrite::PreparedRewrite>
 pub mod iceberg::delete_vector
 pub struct iceberg::delete_vector::DeleteVector
 impl iceberg::delete_vector::DeleteVector

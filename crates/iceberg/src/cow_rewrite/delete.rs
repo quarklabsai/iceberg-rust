@@ -81,10 +81,10 @@ impl CowBatchRewriter for DeleteMatchingRows {
 /// `added_data_files` to [`crate::transaction::Transaction::replace_files`]
 /// pinned to the returned base snapshot. A result without changes needs no
 /// commit at all. A table without a snapshot yields an empty result.
-pub async fn prepare_delete(table: &Table, predicate: Predicate) -> Result<PreparedDelete> {
+pub async fn prepare_delete(table: &Table, predicate: Predicate) -> Result<PreparedRewrite> {
     let metadata = table.metadata();
     let Some(snapshot) = metadata.current_snapshot() else {
-        return Ok(PreparedDelete {
+        return Ok(PreparedRewrite {
             base_snapshot_id: None,
             rewrite: CowRewriteResult::default(),
         });
@@ -97,16 +97,16 @@ pub async fn prepare_delete(table: &Table, predicate: Predicate) -> Result<Prepa
         .with_rewriter(Arc::new(DeleteMatchingRows::new(bound)))
         .rewrite()
         .await?;
-    Ok(PreparedDelete {
+    Ok(PreparedRewrite {
         base_snapshot_id: Some(snapshot.snapshot_id()),
         rewrite,
     })
 }
 
-/// The files a typed DELETE would remove and add, and the snapshot they were
-/// computed from.
+/// The files a typed DELETE or UPDATE would remove and add, and the snapshot
+/// they were computed from.
 #[derive(Debug)]
-pub struct PreparedDelete {
+pub struct PreparedRewrite {
     /// The snapshot the rows were read from; `None` for a table without data.
     pub base_snapshot_id: Option<i64>,
     /// Removed and added files and counters.
@@ -114,7 +114,7 @@ pub struct PreparedDelete {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -124,7 +124,7 @@ mod tests {
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use tempfile::TempDir;
 
-    use super::prepare_delete;
+    use super::{PreparedRewrite, prepare_delete};
     use crate::expr::{Predicate, Reference};
     use crate::io::LocalFsStorageFactory;
     use crate::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
@@ -133,10 +133,10 @@ mod tests {
     use crate::transaction::{ApplyTransactionAction, Transaction};
     use crate::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _dir: TempDir,
         catalog: Arc<dyn Catalog>,
-        table: Table,
+        pub(crate) table: Table,
     }
 
     fn arrow_schema() -> Arc<ArrowSchema> {
@@ -153,7 +153,7 @@ mod tests {
     }
 
     /// A table with one data file per element of `files`.
-    async fn fixture(files: Vec<Vec<(Option<i64>, &str)>>) -> Fixture {
+    pub(crate) async fn fixture(files: Vec<Vec<(Option<i64>, &str)>>) -> Fixture {
         let dir = TempDir::new().unwrap();
         let warehouse = format!("file://{}", dir.path().join("warehouse").display());
         let catalog: Arc<dyn Catalog> = Arc::new(
@@ -224,6 +224,11 @@ mod tests {
     /// Runs the delete and commits it when it changes anything.
     async fn delete(fixture: &Fixture, predicate: Predicate) -> Table {
         let prepared = prepare_delete(&fixture.table, predicate).await.unwrap();
+        commit(fixture, prepared).await
+    }
+
+    /// Commits a prepared rewrite through `replace_files` when it changes anything.
+    pub(crate) async fn commit(fixture: &Fixture, prepared: PreparedRewrite) -> Table {
         assert_eq!(
             prepared.base_snapshot_id,
             fixture.table.metadata().current_snapshot_id()
@@ -241,7 +246,7 @@ mod tests {
         tx.commit(fixture.catalog.as_ref()).await.unwrap()
     }
 
-    async fn rows(table: &Table) -> Vec<(Option<i64>, String)> {
+    pub(crate) async fn rows(table: &Table) -> Vec<(Option<i64>, String)> {
         let batches: Vec<RecordBatch> = table
             .scan()
             .build()
@@ -275,7 +280,7 @@ mod tests {
         rows
     }
 
-    fn files() -> Vec<Vec<(Option<i64>, &'static str)>> {
+    pub(crate) fn files() -> Vec<Vec<(Option<i64>, &'static str)>> {
         vec![vec![(Some(1), "a"), (Some(2), "b"), (None, "n")], vec![
             (Some(4), "d"),
             (Some(5), "e"),

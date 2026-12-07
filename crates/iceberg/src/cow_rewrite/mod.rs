@@ -72,15 +72,17 @@
 mod delete;
 mod plan;
 mod rewriter;
+mod update;
 pub(crate) mod writer;
 
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-pub use delete::{DeleteMatchingRows, PreparedDelete, prepare_delete};
+pub use delete::{DeleteMatchingRows, PreparedRewrite, prepare_delete};
 use futures::TryStreamExt;
 pub use plan::CowRewriteFile;
 pub use rewriter::{CowBatchRewrite, CowBatchRewriter};
+pub use update::{Assignment, UpdateMatchingRows, prepare_update};
 
 use crate::arrow::ArrowReaderOptions;
 use crate::expr::Predicate;
