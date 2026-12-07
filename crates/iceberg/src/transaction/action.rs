@@ -242,6 +242,15 @@ impl ActionCommit {
         take(&mut self.updates)
     }
 
+    /// Adds requirements the commit must also satisfy.
+    pub(crate) fn with_requirements(
+        mut self,
+        requirements: impl IntoIterator<Item = TableRequirement>,
+    ) -> Self {
+        self.requirements.extend(requirements);
+        self
+    }
+
     /// Consumes and returns the list of table requirements.
     pub fn take_requirements(&mut self) -> Vec<TableRequirement> {
         take(&mut self.requirements)

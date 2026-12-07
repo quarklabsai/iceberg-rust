@@ -73,9 +73,9 @@ pub(crate) struct SimpleSnapshotProducer {
     owned_artifacts: HashSet<String>,
 }
 
-struct DataFileGroup<'a> {
-    partition_spec: PartitionSpecRef,
-    data_files: Vec<&'a DataFile>,
+pub(crate) struct DataFileGroup<'a> {
+    pub(crate) partition_spec: PartitionSpecRef,
+    pub(crate) data_files: Vec<&'a DataFile>,
 }
 
 impl SimpleSnapshotProducer {
@@ -186,7 +186,7 @@ impl SimpleSnapshotProducer {
     }
 }
 
-fn validated_added_data_files<'a>(
+pub(crate) fn validated_added_data_files<'a>(
     table: &Table,
     data_files: &'a [DataFile],
 ) -> Result<Vec<DataFileGroup<'a>>> {
