@@ -3543,6 +3543,18 @@ pub fn iceberg::table::TableBuilder::metadata_location<T: core::convert::Into<al
 pub fn iceberg::table::TableBuilder::readonly(self, readonly: bool) -> Self
 pub fn iceberg::table::TableBuilder::runtime(self, runtime: iceberg::Runtime) -> Self
 pub mod iceberg::transaction
+pub enum iceberg::transaction::ReplaceKind
+pub iceberg::transaction::ReplaceKind::Overwrite
+pub iceberg::transaction::ReplaceKind::Rewrite
+impl core::clone::Clone for iceberg::transaction::ReplaceKind
+pub fn iceberg::transaction::ReplaceKind::clone(&self) -> iceberg::transaction::ReplaceKind
+impl core::cmp::Eq for iceberg::transaction::ReplaceKind
+impl core::cmp::PartialEq for iceberg::transaction::ReplaceKind
+pub fn iceberg::transaction::ReplaceKind::eq(&self, other: &iceberg::transaction::ReplaceKind) -> bool
+impl core::fmt::Debug for iceberg::transaction::ReplaceKind
+pub fn iceberg::transaction::ReplaceKind::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for iceberg::transaction::ReplaceKind
+impl core::marker::StructuralPartialEq for iceberg::transaction::ReplaceKind
 pub struct iceberg::transaction::ActionCommit
 impl iceberg::transaction::ActionCommit
 pub fn iceberg::transaction::ActionCommit::new(updates: alloc::vec::Vec<iceberg::TableUpdate>, requirements: alloc::vec::Vec<iceberg::TableRequirement>) -> Self
@@ -3571,6 +3583,18 @@ pub fn iceberg::transaction::FastAppendAction::set_snapshot_properties(self, sna
 pub fn iceberg::transaction::FastAppendAction::with_check_duplicate(self, v: bool) -> Self
 impl core::clone::Clone for iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::FastAppendAction::clone(&self) -> iceberg::transaction::FastAppendAction
+pub struct iceberg::transaction::ReplaceFilesAction
+impl iceberg::transaction::ReplaceFilesAction
+pub fn iceberg::transaction::ReplaceFilesAction::add_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+pub fn iceberg::transaction::ReplaceFilesAction::expect_default_spec_id(self, spec_id: i32) -> Self
+pub fn iceberg::transaction::ReplaceFilesAction::expect_schema_id(self, schema_id: i32) -> Self
+pub fn iceberg::transaction::ReplaceFilesAction::remove_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+pub fn iceberg::transaction::ReplaceFilesAction::set_commit_uuid(self, commit_uuid: uuid::Uuid) -> Self
+pub fn iceberg::transaction::ReplaceFilesAction::set_snapshot_properties(self, snapshot_properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
+pub fn iceberg::transaction::ReplaceFilesAction::with_kind(self, kind: iceberg::transaction::ReplaceKind) -> Self
+impl core::clone::Clone for iceberg::transaction::ReplaceFilesAction
+pub fn iceberg::transaction::ReplaceFilesAction::clone(&self) -> iceberg::transaction::ReplaceFilesAction
+pub struct iceberg::transaction::ReplaceFilesState
 pub struct iceberg::transaction::ReplaceSortOrderAction
 impl iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::ReplaceSortOrderAction::asc(self, name: &str, null_order: iceberg::spec::NullOrder) -> Self
@@ -3585,6 +3609,7 @@ pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn icebe
 pub fn iceberg::transaction::Transaction::expire_snapshots(&self) -> iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::Transaction::fast_append(&self) -> iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> Self
+pub fn iceberg::transaction::Transaction::replace_files(&self) -> iceberg::transaction::ReplaceFilesAction
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction

@@ -88,9 +88,9 @@ struct AddedManifests {
     format_version: FormatVersion,
 }
 
-struct DataFileGroup<'a> {
-    partition_spec: PartitionSpecRef,
-    data_files: Vec<&'a DataFile>,
+pub(crate) struct DataFileGroup<'a> {
+    pub(crate) partition_spec: PartitionSpecRef,
+    pub(crate) data_files: Vec<&'a DataFile>,
 }
 
 impl SimpleSnapshotProducer {
@@ -202,7 +202,7 @@ impl SimpleSnapshotProducer {
     }
 }
 
-fn validated_added_data_files<'a>(
+pub(crate) fn validated_added_data_files<'a>(
     table: &Table,
     data_files: &'a [DataFile],
 ) -> Result<Vec<DataFileGroup<'a>>> {
@@ -245,7 +245,7 @@ fn validated_added_data_files<'a>(
 
 /// Writes one data manifest at `path` for `data_files`, all of which must
 /// belong to `partition_spec`, and returns its manifest-list entry.
-async fn write_added_manifest(
+pub(crate) async fn write_added_manifest(
     table: &Table,
     path: String,
     snapshot_id: i64,

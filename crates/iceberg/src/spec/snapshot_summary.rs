@@ -344,10 +344,12 @@ pub(crate) fn update_snapshot_summaries(
     previous_summary: Option<&Summary>,
     truncate_full_table: bool,
 ) -> Result<Summary> {
-    // Validate that the operation is supported
+    // Validate that the operation is supported. `replace` (a rewrite that does
+    // not change rows) keeps totals the same way as the others.
     if summary.operation != Operation::Append
         && summary.operation != Operation::Overwrite
         && summary.operation != Operation::Delete
+        && summary.operation != Operation::Replace
     {
         return Err(invalid_data!("Operation is not supported."));
     }
