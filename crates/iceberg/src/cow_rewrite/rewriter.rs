@@ -34,6 +34,9 @@ pub struct CowBatchRewrite {
     ///
     /// Set this to `true` whenever `output` differs from the input batch,
     /// including filtered rows, updated values, reordered rows, or `None`.
+    /// The orchestrator relies on this: when a file's unchanged prefix
+    /// outgrows the buffer limit it writes those rows by re-reading the
+    /// source file, not from the rewriter's output.
     pub changed: bool,
 }
 

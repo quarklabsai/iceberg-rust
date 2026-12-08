@@ -86,7 +86,7 @@ pub use update::{Assignment, UpdateMatchingRows, prepare_update};
 
 use crate::arrow::ArrowReaderOptions;
 use crate::expr::Predicate;
-use crate::scan::FileScanTaskStream;
+use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use crate::spec::{DataFile, PartitionKey};
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -110,6 +110,15 @@ pub struct CowRewriteStats {
     /// Number of input batches that changed, including batches the rewriter
     /// dropped entirely (`output: None`) even if it did not flag them.
     pub changed_batches: u64,
+    /// Largest number of bytes held in any file's unchanged-prefix buffer,
+    /// measured with [`RecordBatch::get_array_memory_size`].
+    ///
+    /// Never exceeds the limit set with
+    /// [`CowRewriteBuilder::with_prefix_buffer_limit`].
+    pub peak_prefix_buffer_bytes: u64,
+    /// Number of files whose unchanged prefix outgrew the buffer limit and
+    /// was re-read from the source file once the file turned out to change.
+    pub replayed_files: usize,
 }
 
 /// Result of a copy-on-write rewrite operation.
@@ -147,7 +156,11 @@ pub struct CowRewriteBuilder<'a> {
     batch_size: Option<usize>,
     case_sensitive: bool,
     rewriter: Option<Arc<dyn CowBatchRewriter>>,
+    prefix_buffer_limit: usize,
 }
+
+/// Default limit for a file's buffered unchanged prefix: 64 MiB.
+pub const DEFAULT_PREFIX_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
 
 impl<'a> CowRewriteBuilder<'a> {
     /// Creates a copy-on-write rewrite builder for `table`.
@@ -159,7 +172,74 @@ impl<'a> CowRewriteBuilder<'a> {
             batch_size: None,
             case_sensitive: true,
             rewriter: None,
+            prefix_buffer_limit: DEFAULT_PREFIX_BUFFER_LIMIT,
         }
+    }
+
+    /// Sets the most bytes of a file's unchanged prefix kept in memory.
+    ///
+    /// Rows read before a file's first changed batch are buffered so that no
+    /// replacement is written for a file that turns out unchanged. When the
+    /// buffer would grow past `bytes` it is dropped and the scan continues
+    /// without keeping rows. If the file later changes, its unchanged prefix
+    /// is re-read from the source file and streamed into the replacement;
+    /// the rewriter is not called again for those rows, so counters a
+    /// rewriter keeps are not doubled. A limit of `0` never buffers.
+    ///
+    /// Defaults to [`DEFAULT_PREFIX_BUFFER_LIMIT`].
+    pub fn with_prefix_buffer_limit(mut self, bytes: usize) -> Self {
+        self.prefix_buffer_limit = bytes;
+        self
+    }
+
+    fn batch_stream(&self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let mut reader_builder = self.table.reader_builder();
+        if let Some(batch_size) = self.batch_size {
+            reader_builder = reader_builder.with_options(
+                ArrowReaderOptions::builder()
+                    .with_batch_size(batch_size)
+                    .build(),
+            );
+        }
+        Ok(reader_builder.build().read(tasks)?.stream())
+    }
+
+    /// Re-reads the first `rows` visible rows of `task` and writes them
+    /// unchanged to `writer`.
+    ///
+    /// Relies on reading an immutable data file with the same delete files
+    /// returning rows in the same order. Batch boundaries may differ from the
+    /// first read; the last batch is sliced at the row boundary.
+    async fn replay_prefix(
+        &self,
+        task: FileScanTask,
+        rows: u64,
+        writer: &mut dyn crate::writer::IcebergWriter,
+    ) -> Result<()> {
+        let path = task.data_file_path().to_string();
+        let mut remaining = rows;
+        let mut batches = self.batch_stream(task)?;
+        while remaining > 0 {
+            let Some(batch) = batches.try_next().await? else {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "COW rewrite re-read of {path} returned {} fewer rows than the first read",
+                        remaining
+                    ),
+                ));
+            };
+            let num_rows = batch.num_rows() as u64;
+            if num_rows <= remaining {
+                remaining -= num_rows;
+                writer.write(batch).await?;
+            } else {
+                writer.write(batch.slice(0, remaining as usize)).await?;
+                remaining = 0;
+            }
+        }
+        Ok(())
     }
 
     /// Sets the row predicate used to plan candidate files.
@@ -198,15 +278,13 @@ impl<'a> CowRewriteBuilder<'a> {
     ///
     /// Batches read before a file's first changed batch are buffered so that
     /// no replacement file is emitted for a source file that turns out
-    /// unchanged. A file that never changes — or whose first change sits at
-    /// its very end — therefore buffers its entire decoded contents in
-    /// memory. Files are processed sequentially, so peak usage is one decoded
-    /// source file at a time, but that can still be several GB for a
-    /// compaction-sized file. A size-capped fallback that starts writing the
-    /// replacement once the buffer crosses a threshold is left for follow-up
-    /// work.
+    /// unchanged. That buffer is capped by
+    /// [`with_prefix_buffer_limit`](Self::with_prefix_buffer_limit); past the
+    /// cap the prefix is dropped and, if the file later changes, re-read from
+    /// the source file. Files are processed sequentially, so the cap bounds
+    /// the buffered prefix of the whole rewrite, not each file.
     pub async fn rewrite(self) -> Result<CowRewriteResult> {
-        let rewriter = self.rewriter.ok_or_else(|| {
+        let rewriter = self.rewriter.clone().ok_or_else(|| {
             Error::new(
                 ErrorKind::PreconditionFailed,
                 "COW rewrite requires a batch rewriter",
@@ -214,7 +292,7 @@ impl<'a> CowRewriteBuilder<'a> {
         })?;
         let files = plan::plan_cow_rewrite_files(
             self.table,
-            Some(self.predicate),
+            Some(self.predicate.clone()),
             self.snapshot_id,
             self.case_sensitive,
         )
@@ -249,14 +327,18 @@ impl<'a> CowRewriteBuilder<'a> {
             // flushed to the writer and all subsequent batches stream straight
             // through.
             //
-            // Worst-case footprint: for a file that never changes (or whose
-            // first change sits at its very end) the prefix holds the entire
-            // decoded source file in memory. Files are processed sequentially,
-            // so peak usage is one file at a time, but that can still be several
-            // GB for a compaction-sized file. A size-capped fallback that starts
-            // writing the replacement once the buffer crosses a threshold is
-            // left for follow-up work.
+            // The buffer is capped at `prefix_buffer_limit` bytes. Past the cap
+            // it is dropped (`prefix_spilled`) and only `prefix_rows` is kept;
+            // if the file then changes, those rows are re-read from the source
+            // file and written unchanged. Unchanged batches equal their input
+            // by the `CowBatchRewrite::changed` contract, so re-reading the
+            // input is equivalent to replaying the buffered outputs, and the
+            // rewriter is called once per row either way.
             let mut prefix: Vec<RecordBatch> = Vec::new();
+            let mut prefix_bytes = 0_usize;
+            let mut prefix_rows = 0_u64;
+            let mut prefix_spilled = false;
+            let replay_task = scan_task.clone();
             let mut file_changed = false;
             let mut file_input_rows = 0_u64;
             let mut file_output_rows = 0_u64;
@@ -270,22 +352,12 @@ impl<'a> CowRewriteBuilder<'a> {
             // Planning already cleared the row predicate (see
             // `ManifestEntryContext::into_cow_rewrite_file`), so this task
             // reads every row of the source file.
-            let tasks = Box::pin(futures::stream::iter(vec![Ok(scan_task)])) as FileScanTaskStream;
-
+            //
             // Each candidate file gets its own reader so the per-file prefix
             // and lazy-writer semantics stay intact; the delete-file cache is
             // therefore also per file, and equality deletes shared by several
             // candidates are fetched once per file.
-            let mut reader_builder = self.table.reader_builder();
-            if let Some(batch_size) = self.batch_size {
-                reader_builder = reader_builder.with_options(
-                    ArrowReaderOptions::builder()
-                        .with_batch_size(batch_size)
-                        .build(),
-                );
-            }
-
-            let mut batches = reader_builder.build().read(tasks)?.stream();
+            let mut batches = self.batch_stream(scan_task)?;
             while let Some(batch) = batches.try_next().await? {
                 result.stats.input_rows += batch.num_rows() as u64;
                 file_input_rows += batch.num_rows() as u64;
@@ -314,33 +386,51 @@ impl<'a> CowRewriteBuilder<'a> {
                 // A dropped batch can be the first change. Flush any kept
                 // prefix even when this batch has no output; defer opening the
                 // writer only if there are no rows to preserve yet.
-                if file_changed
-                    && writer.is_none()
-                    && (!prefix.is_empty() || rewrite.output.is_some())
+                if file_changed && writer.is_none() && (prefix_rows > 0 || rewrite.output.is_some())
                 {
                     let partition_key =
                         source_partition_key(self.table, &old_data_file, &write_schema)?;
-                    writer = Some(
-                        writer::build_replacement_writer(
-                            self.table,
-                            write_schema.clone(),
-                            Some(partition_key),
-                        )
-                        .await?,
-                    );
+                    let mut new_writer = writer::build_replacement_writer(
+                        self.table,
+                        write_schema.clone(),
+                        Some(partition_key),
+                    )
+                    .await?;
+                    if prefix_spilled {
+                        result.stats.replayed_files += 1;
+                        self.replay_prefix(replay_task.clone(), prefix_rows, &mut *new_writer)
+                            .await?;
+                    } else {
+                        for prefix_batch in prefix.drain(..) {
+                            new_writer.write(prefix_batch).await?;
+                        }
+                    }
+                    writer = Some(new_writer);
                 }
 
                 if let Some(writer) = writer.as_mut() {
-                    for prefix_batch in prefix.drain(..) {
-                        writer.write(prefix_batch).await?;
-                    }
                     if let Some(output) = rewrite.output {
                         file_output_rows += output.num_rows() as u64;
                         writer.write(output).await?;
                     }
                 } else if let Some(output) = rewrite.output {
                     file_output_rows += output.num_rows() as u64;
-                    prefix.push(output);
+                    prefix_rows += output.num_rows() as u64;
+                    if !prefix_spilled {
+                        let size = output.get_array_memory_size();
+                        if prefix_bytes.saturating_add(size) > self.prefix_buffer_limit {
+                            prefix.clear();
+                            prefix_bytes = 0;
+                            prefix_spilled = true;
+                        } else {
+                            prefix_bytes += size;
+                            prefix.push(output);
+                            result.stats.peak_prefix_buffer_bytes = result
+                                .stats
+                                .peak_prefix_buffer_bytes
+                                .max(prefix_bytes as u64);
+                        }
+                    }
                 }
             }
 
@@ -1171,6 +1261,8 @@ mod tests {
                 input_rows: 0,
                 output_rows: 0,
                 changed_batches: 0,
+                peak_prefix_buffer_bytes: 0,
+                replayed_files: 0,
             },
         };
 
@@ -1672,5 +1764,173 @@ mod tests {
             .with_rewriter(Arc::new(MutatePartitionColumn))
             .rewrite()
             .await;
+    }
+
+    /// Deletes one id and counts every row and batch it is called with.
+    struct DeleteOneIdCounting {
+        target: i32,
+        rows_seen: std::sync::atomic::AtomicU64,
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl DeleteOneIdCounting {
+        fn new(target: i32) -> Self {
+            Self {
+                target,
+                rows_seen: std::sync::atomic::AtomicU64::new(0),
+                calls: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl CowBatchRewriter for DeleteOneIdCounting {
+        fn rewrite_batch(&self, batch: RecordBatch) -> Result<CowBatchRewrite> {
+            use std::sync::atomic::Ordering;
+            self.rows_seen
+                .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let ids = batch
+                .column_by_name("id")
+                .ok_or_else(|| Error::new(ErrorKind::DataInvalid, "missing id column"))?
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| Error::new(ErrorKind::DataInvalid, "id must be Int32"))?;
+            let keep = BooleanArray::from_iter(ids.iter().map(|id| Some(id != Some(self.target))));
+            if keep.true_count() == batch.num_rows() {
+                return Ok(CowBatchRewrite {
+                    output: Some(batch),
+                    changed: false,
+                });
+            }
+            let output = arrow_select::filter::filter_record_batch(&batch, &keep)
+                .map_err(|err| Error::new(ErrorKind::Unexpected, err.to_string()))?;
+            Ok(CowBatchRewrite {
+                output: Some(output),
+                changed: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cow_rewrite_replays_spilled_prefix_when_last_batch_changes() -> Result<()> {
+        let fixture = test_table_with_ids((1..=100).collect()).await?;
+        let rewriter = Arc::new(DeleteOneIdCounting::new(100));
+
+        let result = CowRewriteBuilder::new(&fixture.table)
+            .with_batch_size(10)
+            .with_prefix_buffer_limit(1)
+            .with_rewriter(rewriter.clone())
+            .rewrite()
+            .await?;
+
+        assert_eq!(result.removed_data_files.len(), 1);
+        assert_eq!(result.added_data_files.len(), 1);
+        assert_eq!(result.stats.replayed_files, 1);
+        assert_eq!(result.stats.changed_batches, 1);
+        assert_eq!(result.stats.input_rows, 100);
+        assert_eq!(result.stats.output_rows, 99);
+        assert_eq!(result.stats.peak_prefix_buffer_bytes, 0);
+        // The rewriter saw each row once, across more than one batch.
+        assert_eq!(
+            rewriter
+                .rows_seen
+                .load(std::sync::atomic::Ordering::Relaxed),
+            100
+        );
+        assert!(rewriter.calls.load(std::sync::atomic::Ordering::Relaxed) > 1);
+
+        let ids = read_ids(&fixture.table, &result.added_data_files).await?;
+        assert_eq!(ids, (1..=99).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cow_rewrite_unchanged_file_past_limit_writes_nothing() -> Result<()> {
+        let fixture = test_table_with_ids((1..=100).collect()).await?;
+
+        let result = CowRewriteBuilder::new(&fixture.table)
+            .with_batch_size(10)
+            .with_prefix_buffer_limit(1)
+            .with_rewriter(Arc::new(KeepAll))
+            .rewrite()
+            .await?;
+
+        assert!(!result.has_changes());
+        assert_eq!(result.unchanged_data_files.len(), 1);
+        assert_eq!(result.stats.replayed_files, 0);
+        assert_eq!(result.stats.output_rows, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cow_rewrite_prefix_buffer_stays_under_limit() -> Result<()> {
+        let fixture = test_table_with_ids((1..=100).collect()).await?;
+        let limit = 4096;
+        let rewriter = Arc::new(DeleteOneIdCounting::new(95));
+
+        let result = CowRewriteBuilder::new(&fixture.table)
+            .with_batch_size(10)
+            .with_prefix_buffer_limit(limit)
+            .with_rewriter(rewriter.clone())
+            .rewrite()
+            .await?;
+
+        assert!(result.stats.peak_prefix_buffer_bytes <= limit as u64);
+        assert_eq!(
+            rewriter
+                .rows_seen
+                .load(std::sync::atomic::Ordering::Relaxed),
+            100
+        );
+        let ids = read_ids(&fixture.table, &result.added_data_files).await?;
+        assert_eq!(ids, (1..=100).filter(|id| *id != 95).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cow_rewrite_default_limit_keeps_small_prefix_in_memory() -> Result<()> {
+        let fixture = test_table_with_ids((1..=100).collect()).await?;
+
+        let result = CowRewriteBuilder::new(&fixture.table)
+            .with_batch_size(10)
+            .with_rewriter(Arc::new(DeleteOneIdCounting::new(100)))
+            .rewrite()
+            .await?;
+
+        assert_eq!(result.stats.replayed_files, 0);
+        assert!(result.stats.peak_prefix_buffer_bytes > 0);
+        let ids = read_ids(&fixture.table, &result.added_data_files).await?;
+        assert_eq!(ids, (1..=99).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_prefix_slices_at_row_boundary() -> Result<()> {
+        let fixture = test_table_with_ids((1..=30).collect()).await?;
+        let files = super::plan::plan_cow_rewrite_files(&fixture.table, None, None, true).await?;
+        let task = files.into_iter().next().expect("one file").scan_task;
+        let builder = CowRewriteBuilder::new(&fixture.table).with_batch_size(10);
+        let mut writer =
+            super::writer::build_replacement_writer(&fixture.table, task.schema_ref(), None)
+                .await?;
+
+        builder
+            .replay_prefix(task.clone(), 15, &mut *writer)
+            .await?;
+        let written = writer.close().await?;
+        assert_eq!(
+            read_ids(&fixture.table, &written).await?,
+            (1..=15).collect::<Vec<_>>()
+        );
+
+        let mut writer =
+            super::writer::build_replacement_writer(&fixture.table, task.schema_ref(), None)
+                .await?;
+        let err = builder
+            .replay_prefix(task, 31, &mut *writer)
+            .await
+            .expect_err("more rows than the file holds");
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        Ok(())
     }
 }
