@@ -364,10 +364,10 @@ mod tests {
     use super::ReplaceKind;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestStatus,
-        Operation, Struct,
+        Operation, PrimitiveType, Struct, Type,
     };
     use crate::table::Table;
-    use crate::transaction::{Transaction, TransactionAction};
+    use crate::transaction::{AddColumn, Transaction, TransactionAction};
     use crate::{ErrorKind, TableRequirement};
 
     fn data_file(table: &Table, path: &str, record_count: u64) -> DataFile {
@@ -479,6 +479,54 @@ mod tests {
         assert_eq!(summary.additional_properties["deleted-data-files"], "1");
         assert_eq!(summary.additional_properties["added-data-files"], "1");
         assert_eq!(summary.additional_properties["total-data-files"], "3");
+    }
+
+    #[tokio::test]
+    async fn rewritten_manifest_keeps_the_schema_its_entries_were_written_under() {
+        let table = crate::transaction::tests::make_v2_minimal_table();
+        let a = data_file(&table, "test/a.parquet", 1);
+        let b = data_file(&table, "test/b.parquet", 2);
+        let table = append(&table, vec![a.clone(), b.clone()]).await;
+        let written_under = table.metadata().current_schema_id();
+
+        let evolve = Transaction::new(&table)
+            .update_schema()
+            .add_column(AddColumn::optional(
+                "note",
+                Type::Primitive(PrimitiveType::String),
+            ));
+        let table = commit(evolve, &table).await.unwrap();
+        assert_ne!(table.metadata().current_schema_id(), written_under);
+
+        let action = Transaction::new(&table)
+            .replace_files()
+            .remove_data_files([a.clone()]);
+        let table = commit(action, &table).await.unwrap();
+
+        // The manifest that now records `a` as deleted also keeps `b`; its
+        // entries were encoded under the old schema, so it stays on it.
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let mut rewritten = 0;
+        for manifest_file in list.consume_entries() {
+            let manifest = table
+                .object_cache()
+                .get_manifest(&manifest_file)
+                .await
+                .unwrap();
+            if manifest
+                .entries()
+                .iter()
+                .any(|entry| entry.status() == ManifestStatus::Deleted)
+            {
+                rewritten += 1;
+                assert_eq!(manifest.metadata().schema_id(), written_under);
+            }
+        }
+        assert_eq!(rewritten, 1);
+        assert_eq!(live(&table).await.keys().collect::<Vec<_>>(), [
+            "test/b.parquet"
+        ]);
     }
 
     #[tokio::test]
