@@ -297,10 +297,12 @@ impl core::marker::Copy for iceberg::cow_rewrite::CowRewriteStats
 impl core::marker::StructuralPartialEq for iceberg::cow_rewrite::CowRewriteStats
 pub struct iceberg::cow_rewrite::DeleteMatchingRows
 impl iceberg::cow_rewrite::DeleteMatchingRows
+pub fn iceberg::cow_rewrite::DeleteMatchingRows::deleted_rows(&self) -> u64
 pub fn iceberg::cow_rewrite::DeleteMatchingRows::new(predicate: iceberg::expr::BoundPredicate) -> Self
 impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::DeleteMatchingRows
 pub fn iceberg::cow_rewrite::DeleteMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
 pub struct iceberg::cow_rewrite::PreparedRewrite
+pub iceberg::cow_rewrite::PreparedRewrite::affected_rows: u64
 pub iceberg::cow_rewrite::PreparedRewrite::base_snapshot_id: core::option::Option<i64>
 pub iceberg::cow_rewrite::PreparedRewrite::rewrite: iceberg::cow_rewrite::CowRewriteResult
 impl core::fmt::Debug for iceberg::cow_rewrite::PreparedRewrite

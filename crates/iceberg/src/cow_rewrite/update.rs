@@ -20,6 +20,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_arith::boolean::and;
 use arrow_array::{ArrayRef, RecordBatch, Scalar, new_null_array};
@@ -77,11 +78,14 @@ struct BoundAssignment {
 pub struct UpdateMatchingRows {
     predicate: BoundPredicate,
     assignments: Vec<BoundAssignment>,
+    matched: AtomicU64,
 }
 
 impl CowBatchRewriter for UpdateMatchingRows {
     fn rewrite_batch(&self, batch: RecordBatch) -> Result<CowBatchRewrite> {
         let matching = rows_matching(&self.predicate, &batch)?;
+        self.matched
+            .fetch_add(matching.true_count() as u64, Ordering::Relaxed);
         if matching.true_count() == 0 {
             return Ok(CowBatchRewrite {
                 output: Some(batch),
@@ -239,23 +243,27 @@ pub async fn prepare_update(
         return Ok(PreparedRewrite {
             base_snapshot_id: None,
             rewrite: Default::default(),
+            affected_rows: 0,
         });
     };
     let schema = snapshot.schema(metadata)?;
     let assignments = bind_assignments(assignments, &schema, metadata)?;
     let bound = predicate.bind(schema, true)?;
+    let rewriter = Arc::new(UpdateMatchingRows {
+        predicate: bound,
+        assignments,
+        matched: AtomicU64::new(0),
+    });
     let rewrite = CowRewriteBuilder::new(table)
         .with_snapshot_id(snapshot.snapshot_id())
         .with_predicate(predicate)
-        .with_rewriter(Arc::new(UpdateMatchingRows {
-            predicate: bound,
-            assignments,
-        }))
+        .with_rewriter(rewriter.clone())
         .rewrite()
         .await?;
     Ok(PreparedRewrite {
         base_snapshot_id: Some(snapshot.snapshot_id()),
         rewrite,
+        affected_rows: rewriter.matched.load(Ordering::Relaxed),
     })
 }
 
@@ -283,6 +291,7 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.rewrite.removed_data_files.len(), 2);
         assert_eq!(prepared.rewrite.added_data_files.len(), 2);
+        assert_eq!(prepared.affected_rows, 3);
         let table = commit(&fixture, prepared).await;
         assert_eq!(rows(&table).await, [
             (None, "n".to_string()),
@@ -334,6 +343,8 @@ mod tests {
         .await
         .unwrap();
         assert!(!prepared.rewrite.has_changes());
+        // The matched row counts even though its value did not change.
+        assert_eq!(prepared.affected_rows, 1);
     }
 
     #[tokio::test]

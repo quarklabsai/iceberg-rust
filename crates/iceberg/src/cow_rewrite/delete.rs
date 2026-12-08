@@ -18,6 +18,7 @@
 //! Typed predicate DELETE on top of the copy-on-write primitive.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_select::filter::filter_record_batch;
@@ -35,12 +36,21 @@ use crate::{Error, ErrorKind, Result};
 /// schema the batches are read in.
 pub struct DeleteMatchingRows {
     predicate: BoundPredicate,
+    deleted: AtomicU64,
 }
 
 impl DeleteMatchingRows {
     /// Creates a rewriter for `predicate`, already bound to the read schema.
     pub fn new(predicate: BoundPredicate) -> Self {
-        Self { predicate }
+        Self {
+            predicate,
+            deleted: AtomicU64::new(0),
+        }
+    }
+
+    /// Rows dropped so far.
+    pub fn deleted_rows(&self) -> u64 {
+        self.deleted.load(Ordering::Relaxed)
     }
 }
 
@@ -48,6 +58,7 @@ impl CowBatchRewriter for DeleteMatchingRows {
     fn rewrite_batch(&self, batch: RecordBatch) -> Result<CowBatchRewrite> {
         let matching = rows_matching(&self.predicate, &batch)?;
         let deleted = matching.true_count();
+        self.deleted.fetch_add(deleted as u64, Ordering::Relaxed);
         if deleted == 0 {
             return Ok(CowBatchRewrite {
                 output: Some(batch),
@@ -87,19 +98,22 @@ pub async fn prepare_delete(table: &Table, predicate: Predicate) -> Result<Prepa
         return Ok(PreparedRewrite {
             base_snapshot_id: None,
             rewrite: CowRewriteResult::default(),
+            affected_rows: 0,
         });
     };
     let schema = snapshot.schema(metadata)?;
     let bound = predicate.bind(schema, true)?;
+    let rewriter = Arc::new(DeleteMatchingRows::new(bound));
     let rewrite = CowRewriteBuilder::new(table)
         .with_snapshot_id(snapshot.snapshot_id())
         .with_predicate(predicate)
-        .with_rewriter(Arc::new(DeleteMatchingRows::new(bound)))
+        .with_rewriter(rewriter.clone())
         .rewrite()
         .await?;
     Ok(PreparedRewrite {
         base_snapshot_id: Some(snapshot.snapshot_id()),
         rewrite,
+        affected_rows: rewriter.deleted_rows(),
     })
 }
 
@@ -111,6 +125,10 @@ pub struct PreparedRewrite {
     pub base_snapshot_id: Option<i64>,
     /// Removed and added files and counters.
     pub rewrite: CowRewriteResult,
+    /// Rows the predicate matched: deleted rows for a DELETE; for an UPDATE,
+    /// every matched row, including rows that already held the assigned
+    /// values (as SQL reports an UPDATE count).
+    pub affected_rows: u64,
 }
 
 #[cfg(test)]
@@ -310,6 +328,7 @@ pub(crate) mod tests {
         assert_eq!(prepared.rewrite.removed_data_files.len(), 1);
         assert_eq!(prepared.rewrite.added_data_files.len(), 1);
         assert_eq!(prepared.rewrite.stats.output_rows, 2);
+        assert_eq!(prepared.affected_rows, 1);
 
         let table = delete(&fixture, Reference::new("id").equal_to(Datum::long(2))).await;
         assert_eq!(rows(&table).await, [
