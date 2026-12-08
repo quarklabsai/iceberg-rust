@@ -23,16 +23,14 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::{
-    DataContentType, DataFile, ManifestContentType, ManifestFile, ManifestStatus, Operation,
-};
+use crate::spec::{DataContentType, DataFile, ManifestContentType, Operation};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
+use crate::transaction::snapshot::manifest_filter::ManifestFilterManager;
 use crate::transaction::snapshot::simple::validated_added_data_files;
 use crate::transaction::snapshot::{
-    SnapshotCommitInput, current_manifests, generate_snapshot_id, manifest_list_path,
-    manifest_path, new_manifest_writer, validate_files_not_live, write_added_manifest,
-    write_snapshot_commit,
+    AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
+    manifest_list_path, validate_files_not_live, write_added_manifest, write_snapshot_commit,
 };
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind, TableRequirement};
@@ -204,20 +202,15 @@ impl ReplaceFilesAction {
 }
 
 /// Retry-persistent state: one commit UUID and snapshot id per logical
-/// execution, fresh metadata paths per attempt.
+/// execution, fresh metadata paths per attempt, and the manifest filter whose
+/// rewrites are reused across attempts while their sources are unchanged.
 pub struct ReplaceFilesState {
     commit_uuid: Uuid,
     snapshot_id: Option<i64>,
     attempt: u64,
     manifest_counter: u64,
-}
-
-impl ReplaceFilesState {
-    fn next_manifest_path(&mut self, table: &Table) -> Result<String> {
-        let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
-        self.manifest_counter += 1;
-        Ok(path)
-    }
+    owned_artifacts: HashSet<String>,
+    filter: Option<ManifestFilterManager>,
 }
 
 #[async_trait]
@@ -230,6 +223,8 @@ impl TransactionAction for ReplaceFilesAction {
             snapshot_id: None,
             attempt: 0,
             manifest_counter: 0,
+            owned_artifacts: HashSet::new(),
+            filter: None,
         }
     }
 
@@ -243,63 +238,49 @@ impl TransactionAction for ReplaceFilesAction {
             .get_or_insert_with(|| generate_snapshot_id(table));
         let metadata = table.metadata();
 
-        let removed: HashMap<&str, &DataFile> = self
-            .removed
-            .iter()
-            .map(|data_file| (data_file.file_path(), data_file))
-            .collect();
-        let mut found: HashSet<String> = HashSet::new();
-        let mut manifests = Vec::new();
-
-        for manifest_file in current_manifests(table).await? {
-            if manifest_file.content == ManifestContentType::Deletes {
-                if manifest_file.has_added_files() || manifest_file.has_existing_files() {
-                    return Err(Error::new(
-                        ErrorKind::FeatureUnsupported,
-                        "Replacing data files of a table with live delete files is not supported",
-                    ));
-                }
-                manifests.push(manifest_file);
-                continue;
-            }
-            let manifest = table.object_cache().get_manifest(&manifest_file).await?;
-            let touched = manifest
-                .entries()
-                .iter()
-                .any(|entry| entry.is_alive() && removed.contains_key(entry.file_path()));
-            if !touched {
-                manifests.push(manifest_file);
-                continue;
-            }
-            manifests.push(
-                rewrite_manifest(
-                    table,
-                    state.next_manifest_path(table)?,
-                    snapshot_id,
-                    &manifest_file,
-                    &manifest,
-                    &removed,
-                    &mut found,
-                )
-                .await?,
-            );
-        }
-
-        let missing: Vec<&str> = self
-            .removed
-            .iter()
-            .map(DataFile::file_path)
-            .filter(|path| !found.contains(*path))
-            .collect();
-        if !missing.is_empty() {
-            return Err(invalid_data!(
-                "Cannot remove files that are not live in the current snapshot: {}",
-                missing.join(", ")
+        let mut manifests = current_manifests(table).await?;
+        if manifests.iter().any(|manifest| {
+            manifest.content == ManifestContentType::Deletes
+                && (manifest.has_added_files() || manifest.has_existing_files())
+        }) {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Replacing data files of a table with live delete files is not supported",
             ));
         }
 
+        let ReplaceFilesState {
+            commit_uuid,
+            manifest_counter,
+            owned_artifacts,
+            filter,
+            ..
+        } = state;
+        let mut ctx = AttemptContext {
+            table,
+            snapshot_id,
+            commit_uuid: *commit_uuid,
+            manifest_counter,
+            owned_artifacts,
+        };
+        // Manifests that hold a removed file are rewritten with it `Deleted`
+        // and every other live entry `Existing`; a removed file that is not
+        // live fails the attempt.
+        let filtered = filter
+            .get_or_insert_with(|| {
+                ManifestFilterManager::builder()
+                    .content(ManifestContentType::Data)
+                    .files_to_remove(&self.removed)
+                    .fail_missing_delete_paths(true)
+                    .build()
+            })
+            .filter(&mut ctx, manifests)
+            .await?;
+        check_exact_descriptors(&self.removed, filtered.removed_files())?;
+        manifests = filtered.into_parts().0;
+
         for group in validated_added_data_files(table, &self.added)? {
-            let path = state.next_manifest_path(table)?;
+            let path = ctx.next_manifest_path()?;
             manifests.push(
                 write_added_manifest(
                     table,
@@ -348,63 +329,32 @@ impl TransactionAction for ReplaceFilesAction {
     }
 }
 
-/// Rewrites one data manifest: removed files become `Deleted` entries of this
-/// snapshot, every other live entry is kept as `Existing` with its original
-/// snapshot id and sequence numbers, and entries already deleted by an earlier
-/// snapshot are dropped (they are recorded in that snapshot's manifests).
-async fn rewrite_manifest(
-    table: &Table,
-    path: String,
-    snapshot_id: i64,
-    manifest_file: &ManifestFile,
-    manifest: &crate::spec::Manifest,
-    removed: &HashMap<&str, &DataFile>,
-    found: &mut HashSet<String>,
-) -> Result<ManifestFile> {
-    let metadata = table.metadata();
-    let partition_spec = metadata
-        .partition_spec_by_id(manifest_file.partition_spec_id)
-        .ok_or_else(|| {
-            invalid_data!(
-                "Cannot find partition spec {} for manifest {}",
-                manifest_file.partition_spec_id,
-                manifest_file.manifest_path
-            )
-        })?
-        .clone();
-    let mut writer = new_manifest_writer(
-        table,
-        path,
-        snapshot_id,
-        ManifestContentType::Data,
-        metadata.current_schema().clone(),
-        partition_spec,
-    )?;
-    for entry in manifest.entries() {
-        if entry.status() == ManifestStatus::Deleted {
-            continue;
+/// Refuses a removal whose live entry differs from the descriptor the caller
+/// gave, or a file that is live more than once.
+///
+/// `live` holds the entries the manifest filter marked `Deleted`, as read from
+/// the table's manifests; the filter matches by path only.
+fn check_exact_descriptors(expected: &[DataFile], live: &[DataFile]) -> Result<()> {
+    let expected: HashMap<&str, &DataFile> = expected
+        .iter()
+        .map(|data_file| (data_file.file_path(), data_file))
+        .collect();
+    let mut seen = HashSet::new();
+    for data_file in live {
+        if !seen.insert(data_file.file_path()) {
+            return Err(invalid_data!(
+                "Data file {} is live more than once in the current snapshot",
+                data_file.file_path()
+            ));
         }
-        let entry = entry.as_ref().clone();
-        match removed.get(entry.file_path()) {
-            Some(expected) => {
-                if entry.data_file() != *expected {
-                    return Err(invalid_data!(
-                        "The descriptor of {} differs from the live file in the table",
-                        entry.file_path()
-                    ));
-                }
-                if !found.insert(entry.file_path().to_string()) {
-                    return Err(invalid_data!(
-                        "Data file {} is live more than once in the current snapshot",
-                        entry.file_path()
-                    ));
-                }
-                writer.add_delete_entry(entry)?;
-            }
-            None => writer.add_existing_entry(entry)?,
+        if expected.get(data_file.file_path()) != Some(&data_file) {
+            return Err(invalid_data!(
+                "The descriptor of {} differs from the live file in the table",
+                data_file.file_path()
+            ));
         }
     }
-    writer.write_manifest_file().await
+    Ok(())
 }
 
 #[cfg(test)]
