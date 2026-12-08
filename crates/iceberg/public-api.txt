@@ -256,6 +256,7 @@ pub async fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::rewrite(self) -> icebe
 pub fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::with_batch_size(self, batch_size: usize) -> Self
 pub fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::with_case_sensitive(self, case_sensitive: bool) -> Self
 pub fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::with_predicate(self, predicate: iceberg::expr::Predicate) -> Self
+pub fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::with_prefix_buffer_limit(self, bytes: usize) -> Self
 pub fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::with_rewriter(self, rewriter: alloc::sync::Arc<dyn iceberg::cow_rewrite::CowBatchRewriter>) -> Self
 pub fn iceberg::cow_rewrite::CowRewriteBuilder<'a>::with_snapshot_id(self, snapshot_id: i64) -> Self
 pub struct iceberg::cow_rewrite::CowRewriteFile
@@ -282,6 +283,8 @@ pub iceberg::cow_rewrite::CowRewriteStats::candidate_files: usize
 pub iceberg::cow_rewrite::CowRewriteStats::changed_batches: u64
 pub iceberg::cow_rewrite::CowRewriteStats::input_rows: u64
 pub iceberg::cow_rewrite::CowRewriteStats::output_rows: u64
+pub iceberg::cow_rewrite::CowRewriteStats::peak_prefix_buffer_bytes: u64
+pub iceberg::cow_rewrite::CowRewriteStats::replayed_files: usize
 pub iceberg::cow_rewrite::CowRewriteStats::rewritten_files: usize
 pub iceberg::cow_rewrite::CowRewriteStats::unchanged_files: usize
 impl core::clone::Clone for iceberg::cow_rewrite::CowRewriteStats
@@ -310,6 +313,7 @@ pub fn iceberg::cow_rewrite::PreparedRewrite::fmt(&self, f: &mut core::fmt::Form
 pub struct iceberg::cow_rewrite::UpdateMatchingRows
 impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::UpdateMatchingRows
 pub fn iceberg::cow_rewrite::UpdateMatchingRows::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
+pub const iceberg::cow_rewrite::DEFAULT_PREFIX_BUFFER_LIMIT: usize
 pub trait iceberg::cow_rewrite::CowBatchRewriter: core::marker::Send + core::marker::Sync
 pub fn iceberg::cow_rewrite::CowBatchRewriter::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
 impl iceberg::cow_rewrite::CowBatchRewriter for iceberg::cow_rewrite::DeleteMatchingRows
