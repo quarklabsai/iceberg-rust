@@ -55,13 +55,17 @@ pub enum ReplaceKind {
 /// table UUID, the `main` head of that base, and, when given, the schema and
 /// partition spec the caller planned against.
 ///
-/// Only data files are supported, on tables whose current snapshot has no
-/// live delete files.
+/// By default the table's current snapshot must have no live delete files. A
+/// rewrite may opt in with [`Self::allow_live_delete_files`] when the files it
+/// adds already have every applicable delete applied, and may remove position
+/// delete files that apply only to the data files it removes.
 #[derive(Clone)]
 pub struct ReplaceFilesAction {
     kind: ReplaceKind,
     removed: Vec<DataFile>,
     added: Vec<DataFile>,
+    removed_deletes: Vec<DataFile>,
+    allow_live_deletes: bool,
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
     expected_schema_id: Option<i32>,
@@ -74,6 +78,8 @@ impl ReplaceFilesAction {
             kind: ReplaceKind::Overwrite,
             removed: vec![],
             added: vec![],
+            removed_deletes: vec![],
+            allow_live_deletes: false,
             commit_uuid: None,
             snapshot_properties: HashMap::new(),
             expected_schema_id: None,
@@ -98,6 +104,26 @@ impl ReplaceFilesAction {
     /// Data files to add. None may be live in the base snapshot.
     pub fn add_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.added.extend(data_files);
+        self
+    }
+
+    /// Accept a base with live delete files. Only for a [`ReplaceKind::Rewrite`]
+    /// whose added files already have every delete applicable to the removed
+    /// files applied: the added files get this snapshot's sequence number, so
+    /// older equality deletes no longer apply to them.
+    pub fn allow_live_delete_files(mut self, allow: bool) -> Self {
+        self.allow_live_deletes = allow;
+        self
+    }
+
+    /// Position delete files to remove. Each must name, as its referenced data
+    /// file, one of the data files this replacement removes, so it applies to
+    /// nothing once they are gone. Requires [`Self::allow_live_delete_files`].
+    pub fn remove_position_delete_files(
+        mut self,
+        delete_files: impl IntoIterator<Item = DataFile>,
+    ) -> Self {
+        self.removed_deletes.extend(delete_files);
         self
     }
 
@@ -139,7 +165,47 @@ impl ReplaceFilesAction {
                 "A rewrite must add the files that replace the removed ones",
             ));
         }
+        if self.allow_live_deletes && self.kind != ReplaceKind::Rewrite {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Only a rewrite may replace data files of a table with live delete files",
+            ));
+        }
+        if !self.removed_deletes.is_empty() && !self.allow_live_deletes {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Removing delete files requires allow_live_delete_files",
+            ));
+        }
+        let removed_paths: HashSet<&str> =
+            self.removed.iter().map(|file| file.file_path()).collect();
+        for delete_file in &self.removed_deletes {
+            if delete_file.content_type() != DataContentType::PositionDeletes {
+                return Err(invalid_data!(
+                    "Only position delete files can be removed, got {:?} for {}",
+                    delete_file.content_type(),
+                    delete_file.file_path()
+                ));
+            }
+            match delete_file.referenced_data_file() {
+                Some(referenced) if removed_paths.contains(referenced.as_str()) => {}
+                _ => {
+                    return Err(invalid_data!(
+                        "Position delete file {} does not apply only to a removed data file",
+                        delete_file.file_path()
+                    ));
+                }
+            }
+        }
         let mut seen = HashSet::new();
+        for delete_file in &self.removed_deletes {
+            if !seen.insert(delete_file.file_path()) {
+                return Err(invalid_data!(
+                    "Delete file {} appears more than once in the replacement",
+                    delete_file.file_path()
+                ));
+            }
+        }
         for data_file in self.removed.iter().chain(&self.added) {
             if data_file.content_type() != DataContentType::Data {
                 return Err(invalid_data!(
@@ -211,6 +277,7 @@ pub struct ReplaceFilesState {
     manifest_counter: u64,
     owned_artifacts: HashSet<String>,
     filter: Option<ManifestFilterManager>,
+    delete_filter: Option<ManifestFilterManager>,
 }
 
 #[async_trait]
@@ -225,6 +292,7 @@ impl TransactionAction for ReplaceFilesAction {
             manifest_counter: 0,
             owned_artifacts: HashSet::new(),
             filter: None,
+            delete_filter: None,
         }
     }
 
@@ -239,10 +307,12 @@ impl TransactionAction for ReplaceFilesAction {
         let metadata = table.metadata();
 
         let mut manifests = current_manifests(table).await?;
-        if manifests.iter().any(|manifest| {
-            manifest.content == ManifestContentType::Deletes
-                && (manifest.has_added_files() || manifest.has_existing_files())
-        }) {
+        if !self.allow_live_deletes
+            && manifests.iter().any(|manifest| {
+                manifest.content == ManifestContentType::Deletes
+                    && (manifest.has_added_files() || manifest.has_existing_files())
+            })
+        {
             return Err(Error::new(
                 ErrorKind::FeatureUnsupported,
                 "Replacing data files of a table with live delete files is not supported",
@@ -254,6 +324,7 @@ impl TransactionAction for ReplaceFilesAction {
             manifest_counter,
             owned_artifacts,
             filter,
+            delete_filter,
             ..
         } = state;
         let mut ctx = AttemptContext {
@@ -278,6 +349,20 @@ impl TransactionAction for ReplaceFilesAction {
             .await?;
         check_exact_descriptors(&self.removed, filtered.removed_files())?;
         manifests = filtered.into_parts().0;
+        if !self.removed_deletes.is_empty() {
+            let filtered = delete_filter
+                .get_or_insert_with(|| {
+                    ManifestFilterManager::builder()
+                        .content(ManifestContentType::Deletes)
+                        .files_to_remove(&self.removed_deletes)
+                        .fail_missing_delete_paths(true)
+                        .build()
+                })
+                .filter(&mut ctx, manifests)
+                .await?;
+            check_exact_descriptors(&self.removed_deletes, filtered.removed_files())?;
+            manifests = filtered.into_parts().0;
+        }
 
         for group in validated_added_data_files(table, &self.added)? {
             let path = ctx.next_manifest_path()?;
@@ -298,19 +383,20 @@ impl TransactionAction for ReplaceFilesAction {
             manifest_list_path(table, snapshot_id, state.attempt, state.commit_uuid)?;
         state.attempt += 1;
 
-        let commit = write_snapshot_commit(table, SnapshotCommitInput {
-            snapshot_id,
-            manifest_list_path,
-            operation: self.operation(),
-            properties: self.snapshot_properties.clone(),
-            added_files: &self.added,
-            removed_files: &self.removed,
-            // Tables with live delete files are refused above, so no delete
-            // file is removed.
-            removed_delete_files: &[],
-            manifests,
-            truncate_full_table: false,
-        })
+        let commit = write_snapshot_commit(
+            table,
+            SnapshotCommitInput {
+                snapshot_id,
+                manifest_list_path,
+                operation: self.operation(),
+                properties: self.snapshot_properties.clone(),
+                added_files: &self.added,
+                removed_files: &self.removed,
+                removed_delete_files: &self.removed_deletes,
+                manifests,
+                truncate_full_table: false,
+            },
+        )
         .await?;
 
         Ok(commit.with_requirements([
@@ -463,11 +549,10 @@ mod tests {
         let after = live(&table).await;
         let mut paths: Vec<_> = after.keys().cloned().collect();
         paths.sort();
-        assert_eq!(paths, [
-            "test/b.parquet",
-            "test/c.parquet",
-            "test/d.parquet"
-        ]);
+        assert_eq!(
+            paths,
+            ["test/b.parquet", "test/c.parquet", "test/d.parquet"]
+        );
         assert_eq!(after["test/b.parquet"], before["test/b.parquet"]);
         assert_eq!(after["test/c.parquet"], before["test/c.parquet"]);
         assert_eq!(
@@ -524,9 +609,10 @@ mod tests {
             }
         }
         assert_eq!(rewritten, 1);
-        assert_eq!(live(&table).await.keys().collect::<Vec<_>>(), [
-            "test/b.parquet"
-        ]);
+        assert_eq!(
+            live(&table).await.keys().collect::<Vec<_>>(),
+            ["test/b.parquet"]
+        );
     }
 
     #[tokio::test]
@@ -676,6 +762,92 @@ mod tests {
         assert_eq!(
             commit(stale, &table).await.unwrap_err().kind(),
             ErrorKind::PreconditionFailed
+        );
+    }
+
+    fn position_delete(table: &Table, path: &str, referenced: &str) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(10)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .referenced_data_file(Some(referenced.to_string()))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_deletes_are_accepted_only_by_an_explicit_rewrite_and_removed_only_when_covered() {
+        let table = crate::transaction::tests::make_v2_minimal_table();
+        let a = data_file(&table, "test/a.parquet", 1);
+        let b = data_file(&table, "test/b.parquet", 1);
+        let table = append(&table, vec![a.clone(), b.clone()]).await;
+        let a2 = data_file(&table, "test/a2.parquet", 1);
+
+        // An overwrite may not accept live deletes.
+        let overwrite = Transaction::new(&table)
+            .replace_files()
+            .allow_live_delete_files(true)
+            .remove_data_files([a.clone()])
+            .add_data_files([a2.clone()]);
+        let mut state = overwrite.new_state();
+        assert_eq!(
+            overwrite
+                .commit(&mut state, &table)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::PreconditionFailed
+        );
+
+        // Removing delete files needs the explicit opt-in.
+        let without_opt_in = Transaction::new(&table)
+            .replace_files()
+            .with_kind(ReplaceKind::Rewrite)
+            .remove_data_files([a.clone()])
+            .add_data_files([a2.clone()])
+            .remove_position_delete_files([position_delete(
+                &table,
+                "test/d.parquet",
+                "test/a.parquet",
+            )]);
+        let mut state = without_opt_in.new_state();
+        assert_eq!(
+            without_opt_in
+                .commit(&mut state, &table)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::PreconditionFailed
+        );
+
+        // A position delete that names a file not removed would stop
+        // applying to a live file: refused.
+        let uncovered = Transaction::new(&table)
+            .replace_files()
+            .with_kind(ReplaceKind::Rewrite)
+            .allow_live_delete_files(true)
+            .remove_data_files([a.clone()])
+            .add_data_files([a2.clone()])
+            .remove_position_delete_files([position_delete(
+                &table,
+                "test/d.parquet",
+                "test/b.parquet",
+            )]);
+        let mut state = uncovered.new_state();
+        assert_eq!(
+            uncovered
+                .commit(&mut state, &table)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::DataInvalid
         );
     }
 }
