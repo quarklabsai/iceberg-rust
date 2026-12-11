@@ -117,8 +117,10 @@ impl ReplaceFilesAction {
     }
 
     /// Position delete files to remove. Each must name, as its referenced data
-    /// file, one of the data files this replacement removes, so it applies to
-    /// nothing once they are gone. Requires [`Self::allow_live_delete_files`].
+    /// file, a data file this replacement removes or one that is not live in
+    /// the base (a dangling delete), so it applies to nothing afterwards.
+    /// Requires [`Self::allow_live_delete_files`]. A rewrite that removes only
+    /// delete files removes no data file and adds none.
     pub fn remove_position_delete_files(
         mut self,
         delete_files: impl IntoIterator<Item = DataFile>,
@@ -153,13 +155,13 @@ impl ReplaceFilesAction {
 
     /// Checks the parts of this action that do not depend on the table.
     fn validate(&self) -> Result<()> {
-        if self.removed.is_empty() {
+        if self.removed.is_empty() && self.removed_deletes.is_empty() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
                 "A replacement must remove at least one data file; use fast_append to only add",
             ));
         }
-        if self.kind == ReplaceKind::Rewrite && self.added.is_empty() {
+        if self.kind == ReplaceKind::Rewrite && self.added.is_empty() && !self.removed.is_empty() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
                 "A rewrite must add the files that replace the removed ones",
@@ -177,8 +179,6 @@ impl ReplaceFilesAction {
                 "Removing delete files requires allow_live_delete_files",
             ));
         }
-        let removed_paths: HashSet<&str> =
-            self.removed.iter().map(|file| file.file_path()).collect();
         for delete_file in &self.removed_deletes {
             if delete_file.content_type() != DataContentType::PositionDeletes {
                 return Err(invalid_data!(
@@ -187,14 +187,11 @@ impl ReplaceFilesAction {
                     delete_file.file_path()
                 ));
             }
-            match delete_file.referenced_data_file() {
-                Some(referenced) if removed_paths.contains(referenced.as_str()) => {}
-                _ => {
-                    return Err(invalid_data!(
-                        "Position delete file {} does not apply only to a removed data file",
-                        delete_file.file_path()
-                    ));
-                }
+            if delete_file.referenced_data_file().is_none() {
+                return Err(invalid_data!(
+                    "Position delete file {} does not name the one data file it applies to",
+                    delete_file.file_path()
+                ));
             }
         }
         let mut seen = HashSet::new();
@@ -300,6 +297,33 @@ impl TransactionAction for ReplaceFilesAction {
         self.validate()?;
         self.validate_base(table)?;
         validate_files_not_live(table, &self.added).await?;
+        if !self.removed_deletes.is_empty() {
+            let removed_paths: HashSet<&str> =
+                self.removed.iter().map(|file| file.file_path()).collect();
+            let still_live: Vec<DataFile> = self
+                .removed_deletes
+                .iter()
+                .filter_map(|delete_file| {
+                    let referenced = delete_file.referenced_data_file()?;
+                    (!removed_paths.contains(referenced.as_str())).then(|| {
+                        let mut probe = delete_file.clone();
+                        probe.content = DataContentType::Data;
+                        probe.file_path = referenced;
+                        probe
+                    })
+                })
+                .collect();
+            // A referenced file that is neither removed here nor dangling is
+            // still live: removing its delete would resurrect rows.
+            if let Err(error) = validate_files_not_live(table, &still_live).await {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "A position delete to remove still applies to a live data file: {error}"
+                    ),
+                ));
+            }
+        }
 
         let snapshot_id = *state
             .snapshot_id
