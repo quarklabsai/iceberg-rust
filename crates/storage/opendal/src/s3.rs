@@ -32,6 +32,7 @@ use opendal::services::S3Config;
 use opendal::{Configurator, Operator};
 /// AWS credentials: access key ID, secret access key, and optional session token.
 pub use reqsign_aws_v4::Credential as AwsCredential;
+use reqsign_aws_v4::StaticCredentialProvider;
 /// Trait for types that can asynchronously supply [`AwsCredential`] to a [`CustomAwsCredentialLoader`].
 pub use reqsign_core::ProvideCredential;
 use reqsign_core::{ProvideCredentialChain, ProvideCredentialDyn};
@@ -216,11 +217,33 @@ pub(crate) fn s3_config_build(
         .bucket(bucket);
 
     if let Some(loader) = customized_credential_load {
-        let chain = ProvideCredentialChain::new().push(Arc::clone(&loader.0));
-        builder = builder.credential_provider_chain(chain);
+        builder = builder.credential_provider_chain(s3_credential_chain(cfg, loader));
     }
 
     Operator::new(builder).map_err(from_opendal_error)
+}
+
+/// The credential chain used when a custom loader is installed.
+///
+/// A custom chain replaces OpenDAL's default chain, which is where OpenDAL
+/// would otherwise put configured static keys. Static keys from the
+/// properties (`s3.access-key-id` / `s3.secret-access-key`, with an optional
+/// session token) therefore go first here, so a catalog or `FileIO` that
+/// carries explicit keys never falls through to the loader (and, through it,
+/// to instance metadata) on every request.
+fn s3_credential_chain(
+    cfg: &S3Config,
+    loader: &CustomAwsCredentialLoader,
+) -> ProvideCredentialChain<AwsCredential> {
+    let mut chain = ProvideCredentialChain::new();
+    if let (Some(ak), Some(sk)) = (&cfg.access_key_id, &cfg.secret_access_key) {
+        let provider = StaticCredentialProvider::new(ak, sk);
+        chain = match cfg.session_token.as_deref() {
+            Some(token) => chain.push(provider.with_session_token(token)),
+            None => chain.push(provider),
+        };
+    }
+    chain.push(Arc::clone(&loader.0))
 }
 
 /// Custom AWS credential loader.
@@ -418,5 +441,62 @@ mod tests {
         let storage = OpenDalStorageFactory::Memory.build(&config).unwrap();
         let json = serde_json::to_string(&storage).unwrap();
         assert!(json.contains(r#""retry_num_retries":5"#), "{json}");
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct CountingLoader(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl super::ProvideCredential for CountingLoader {
+        type Credential = super::AwsCredential;
+
+        async fn provide_credential(
+            &self,
+            _: &reqsign_core::Context,
+        ) -> reqsign_core::Result<Option<Self::Credential>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_custom_loader_keeps_configured_static_keys_first() {
+        use std::sync::atomic::Ordering;
+
+        use iceberg::io::{S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY};
+        use reqsign_core::ProvideCredential as _;
+
+        use super::{CustomAwsCredentialLoader, s3_credential_chain};
+
+        let counter = CountingLoader::default();
+        let loader = CustomAwsCredentialLoader::new(counter.clone());
+        let ctx = reqsign_core::Context::new();
+
+        let with_keys = s3_config_parse(HashMap::from([
+            (S3_ACCESS_KEY_ID.to_string(), "static-id".to_string()),
+            (
+                S3_SECRET_ACCESS_KEY.to_string(),
+                "static-secret".to_string(),
+            ),
+        ]))
+        .unwrap();
+        let credential = s3_credential_chain(&with_keys, &loader)
+            .provide_credential(&ctx)
+            .await
+            .unwrap()
+            .expect("static keys resolve");
+        assert_eq!(credential.access_key_id, "static-id");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "loader must not run");
+
+        let without_keys = s3_config_parse(HashMap::new()).unwrap();
+        let credential = s3_credential_chain(&without_keys, &loader)
+            .provide_credential(&ctx)
+            .await
+            .unwrap();
+        assert!(credential.is_none());
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "loader runs without keys"
+        );
     }
 }
