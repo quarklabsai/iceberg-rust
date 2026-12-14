@@ -27,7 +27,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{
-    ADLS_SAS_TOKEN, FileIO, FileIOBuilder, GCS_TOKEN, S3_SESSION_TOKEN, StorageConfig,
+    ADLS_SAS_TOKEN, FileIO, FileIOBuilder, GCS_TOKEN, S3_ENDPOINT, S3_SESSION_TOKEN, StorageConfig,
     StorageCredential, StorageFactory,
 };
 use iceberg::table::Table;
@@ -170,6 +170,12 @@ struct RestCatalogClient {
     /// It could be different from the user config.
     config: RestCatalogProperties,
     props: HashMap<String, String>,
+    /// The client's own `s3.endpoint`, if it set one. It is applied over a
+    /// table's server-provided config when building the table's `FileIO`:
+    /// the endpoint is a property of where this process runs, and a server
+    /// behind a container network may report a host (for example
+    /// `http://minio:9000`) this process cannot resolve.
+    client_s3_endpoint: Option<String>,
     /// Capabilities the server advertises (see [`RestSessionCatalog::supports_endpoint`]).
     endpoints: HashSet<Endpoint>,
     /// Tables reused when the server answers a load with `304 Not Modified`.
@@ -306,6 +312,7 @@ impl RestCatalogClient {
             urls: RestEndpoints::new(&config),
             config,
             props,
+            client_s3_endpoint: user_props.get(S3_ENDPOINT).cloned(),
             http_client,
             endpoints,
         })
@@ -786,6 +793,9 @@ impl RestSessionCatalog {
         let mut props = self.client.props.clone();
         if let Some(config) = extra_config {
             props.extend(config);
+        }
+        if let Some(endpoint) = &self.client.client_s3_endpoint {
+            props.insert(S3_ENDPOINT.to_string(), endpoint.clone());
         }
 
         // If the warehouse is a logical identifier instead of a URL we don't want
@@ -1917,6 +1927,7 @@ mod tests {
         let mut body = load_table_body("v1");
         body["config"] = json!({
             "s3.session-token": "table-token",
+            "s3.endpoint": "http://minio:9000",
             "table.only": "table",
         });
         let (method, path) = match operation {
@@ -1940,6 +1951,10 @@ mod tests {
             ("custom.property".to_string(), "client".to_string()),
             ("s3.region".to_string(), "us-east-1".to_string()),
             ("s3.session-token".to_string(), "client-token".to_string()),
+            (
+                "s3.endpoint".to_string(),
+                "http://localhost:19000".to_string(),
+            ),
         ]);
         let catalog = RestSessionCatalogBuilder::default()
             .with_storage_factory(Arc::new(LocalFsStorageFactory))
@@ -1982,6 +1997,11 @@ mod tests {
             ("s3.region".to_string(), "us-east-2".to_string()),
             ("s3.session-token".to_string(), "table-token".to_string()),
             ("table.only".to_string(), "table".to_string()),
+            // The client's endpoint wins over the table config's.
+            (
+                "s3.endpoint".to_string(),
+                "http://localhost:19000".to_string(),
+            ),
         ]);
         assert_eq!(table.file_io().config().props(), &expected);
         config_mock.assert_async().await;
