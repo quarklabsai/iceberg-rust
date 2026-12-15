@@ -614,7 +614,24 @@ pub struct RestSessionCatalog {
     /// Set once the server refuses a `snapshots=refs` table load; later
     /// compact loads go straight to the full load.
     compact_table_load_unavailable: AtomicBool,
+    /// Storage configuration and credentials the catalog last issued for a
+    /// table, per session. A commit response carries neither, so the table a
+    /// commit returns is built with them; otherwise a table whose storage
+    /// the catalog vends would lose access after its first commit.
+    issued_storage: std::sync::Mutex<HashMap<(String, TableIdent), IssuedStorage>>,
 }
+
+/// What a table load issued: the response `config` and its
+/// `storage-credentials`.
+#[derive(Clone)]
+struct IssuedStorage {
+    config: HashMap<String, String>,
+    storage_credentials: Vec<StorageCredential>,
+}
+
+/// Bound on remembered [`IssuedStorage`] entries; the map is cleared when
+/// it is full, and the next load of a table records it again.
+const ISSUED_STORAGE_MAX_TABLES: usize = 4096;
 
 impl Debug for RestSessionCatalog {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -648,6 +665,7 @@ impl RestSessionCatalog {
             runtime,
             compact_table_load_unavailable: AtomicBool::new(false),
             kms_client,
+            issued_storage: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -734,6 +752,7 @@ impl RestSessionCatalog {
     /// its response vends short-lived storage credentials.
     async fn table_from_load_result(
         &self,
+        context: &SessionContext,
         table_ident: &TableIdent,
         response: LoadTableResult,
     ) -> Result<(Table, bool)> {
@@ -745,6 +764,14 @@ impl RestSessionCatalog {
                 .config
                 .keys()
                 .any(|key| is_short_lived_credential(key));
+        self.remember_issued_storage(
+            context,
+            table_ident,
+            vends_credentials.then(|| IssuedStorage {
+                config: response.config.clone(),
+                storage_credentials: response.storage_credentials.clone().unwrap_or_default(),
+            }),
+        );
 
         let file_io = self
             .load_file_io(
@@ -782,6 +809,43 @@ impl RestSessionCatalog {
             table_builder.build()
         }?;
         Ok((table, vends_credentials))
+    }
+
+    /// Record (or, with `None`, forget) what a load of `table` issued.
+    fn remember_issued_storage(
+        &self,
+        context: &SessionContext,
+        table: &TableIdent,
+        issued: Option<IssuedStorage>,
+    ) {
+        let key = (context.session_id().to_string(), table.clone());
+        let mut map = self
+            .issued_storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match issued {
+            Some(issued) => {
+                if map.len() >= ISSUED_STORAGE_MAX_TABLES && !map.contains_key(&key) {
+                    map.clear();
+                }
+                map.insert(key, issued);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+
+    fn issued_storage(
+        &self,
+        context: &SessionContext,
+        table: &TableIdent,
+    ) -> Option<IssuedStorage> {
+        self.issued_storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(context.session_id().to_string(), table.clone()))
+            .cloned()
     }
 
     async fn load_file_io(
@@ -1225,7 +1289,9 @@ impl SessionCatalog for RestSessionCatalog {
             }
         };
 
-        let (table, vends_credentials) = self.table_from_load_result(table_ident, response).await?;
+        let (table, vends_credentials) = self
+            .table_from_load_result(context, table_ident, response)
+            .await?;
 
         // A load racing a change to this table may cache the pre-change table;
         // the next load's `If-None-Match` check replaces it.
@@ -1291,7 +1357,10 @@ impl SessionCatalog for RestSessionCatalog {
                 ));
             }
         };
-        match self.table_from_load_result(table_ident, response).await {
+        match self
+            .table_from_load_result(context, table_ident, response)
+            .await
+        {
             Ok((table, _)) => Ok(table),
             // Storage the compact response describes but cannot be built
             // from, such as a malformed storage URI, is retried in full.
@@ -1514,8 +1583,15 @@ impl SessionCatalog for RestSessionCatalog {
         };
 
         let phase = timing.phase();
+        // A commit response issues no storage; reuse what the table's last
+        // load issued, if anything.
+        let issued = self.issued_storage(context, commit.identifier());
         let file_io = self
-            .load_file_io(Some(&response.metadata_location), None, None)
+            .load_file_io(
+                Some(&response.metadata_location),
+                issued.as_ref().map(|issued| issued.config.clone()),
+                issued.map(|issued| issued.storage_credentials),
+            )
             .await?;
         timing.file_io_ms = UpdateTableTiming::elapsed_ms(phase);
 
@@ -1680,6 +1756,7 @@ impl RestSessionCatalogBuilder {
                 runtime,
                 kms_client,
                 compact_table_load_unavailable: AtomicBool::new(false),
+                issued_storage: std::sync::Mutex::new(HashMap::new()),
             })
         }
     }
@@ -5070,6 +5147,61 @@ mod tests {
 
         assert_eq!(table.file_io().config().storage_credentials(), [credential]);
         load.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_committed_table_keeps_the_storage_its_load_issued() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let (body, credential) = load_table_body_with_credential();
+        let _load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let commit = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/update_table_response.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder()
+                .uri(server.url())
+                .props(HashMap::from([(
+                    "header.X-Iceberg-Access-Delegation".to_string(),
+                    "vended-credentials".to_string(),
+                )]))
+                .build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = catalog.load_table(&test_table_ident()).await.unwrap();
+        assert_eq!(table.file_io().config().storage_credentials(), [
+            credential.clone()
+        ]);
+        let tx = Transaction::new(&table);
+        let committed = tx
+            .update_table_properties()
+            .set("k".to_string(), "v".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        commit.assert_async().await;
+        assert_eq!(committed.file_io().config().storage_credentials(), [
+            credential
+        ]);
     }
 
     #[test]
