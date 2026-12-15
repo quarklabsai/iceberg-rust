@@ -27,12 +27,15 @@ use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::simple::{AppendIntent, SimpleSnapshotProducer};
 use crate::transaction::snapshot::validate_files_not_live;
 use crate::transaction::{ActionCommit, TransactionAction};
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, TableRequirement};
 
 /// FastAppendAction is a transaction action for fast append data files to the table.
 #[derive(Clone)]
 pub struct FastAppendAction {
     check_duplicate: bool,
+    /// Schema the data files were prepared against; see
+    /// [`Self::with_expected_schema_id`].
+    expected_schema_id: Option<i32>,
     /// Overrides the commit UUID of the producer created in `new_state`.
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
@@ -46,6 +49,7 @@ impl FastAppendAction {
     pub(crate) fn new() -> Self {
         Self {
             check_duplicate: true,
+            expected_schema_id: None,
             commit_uuid: None,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
@@ -56,6 +60,16 @@ impl FastAppendAction {
     /// Set whether to check duplicate files
     pub fn with_check_duplicate(mut self, v: bool) -> Self {
         self.check_duplicate = v;
+        self
+    }
+
+    /// Require the schema the data files were prepared against.
+    ///
+    /// Each attempt checks the refreshed base before preparing manifests (a
+    /// mismatch is not retryable), and the catalog commit carries the same
+    /// `assert-current-schema-id` requirement.
+    pub fn with_expected_schema_id(mut self, schema_id: Option<i32>) -> Self {
+        self.expected_schema_id = schema_id;
         self
     }
 
@@ -129,10 +143,24 @@ impl TransactionAction for FastAppendAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
+        let schema_requirement = self
+            .expected_schema_id
+            .map(|current_schema_id| TableRequirement::CurrentSchemaIdMatch { current_schema_id });
+        if let Some(requirement) = &schema_requirement {
+            requirement
+                .check(Some(table.metadata()))
+                .map_err(|error| error.with_retryable(false))?;
+        }
         if self.check_duplicate {
             validate_files_not_live(table, &self.added_data_files).await?;
         }
-        state.apply(table).await
+        let mut commit = state.apply(table).await?;
+        if let Some(requirement) = schema_requirement {
+            let mut requirements = commit.take_requirements();
+            requirements.push(requirement);
+            return Ok(ActionCommit::new(commit.take_updates(), requirements));
+        }
+        Ok(commit)
     }
 
     async fn cleanup(self, _state: SimpleSnapshotProducer, _table: &Table, _status: CommitStatus) {
@@ -169,6 +197,35 @@ mod tests {
     };
     use crate::transaction::{ApplyTransactionAction, FastAppendAction, Transaction};
     use crate::{ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate};
+
+    #[tokio::test]
+    async fn an_expected_schema_id_is_checked_and_sent_with_the_commit() {
+        let table = make_v2_minimal_table();
+        let schema_id = table.metadata().current_schema_id();
+        let file = crate::test_utils::data_file(&table, "test/schema-bound.parquet", 1);
+
+        let action = Transaction::new(&table)
+            .fast_append()
+            .with_expected_schema_id(Some(schema_id))
+            .add_data_files(vec![file.clone()]);
+        let mut commit = commit_with_fresh_state(action, &table).await.unwrap();
+        assert!(
+            commit
+                .take_requirements()
+                .contains(&TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: schema_id
+                })
+        );
+
+        let stale = Transaction::new(&table)
+            .fast_append()
+            .with_expected_schema_id(Some(schema_id + 1))
+            .add_data_files(vec![file]);
+        let Err(error) = commit_with_fresh_state(stale, &table).await else {
+            panic!("a stale expected schema must refuse the append");
+        };
+        assert!(!error.retryable(), "{error}");
+    }
 
     fn render_template(template: &str, ctx: Value) -> String {
         let mut env = Environment::new();
