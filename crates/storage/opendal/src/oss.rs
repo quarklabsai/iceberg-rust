@@ -53,5 +53,6 @@ pub(crate) fn oss_config_build(cfg: &OssConfig, path: &str) -> Result<Operator> 
 
     let builder = cfg.clone().into_builder().bucket(bucket);
 
+    crate::utils::install_opendal_defaults();
     Operator::new(builder).map_err(from_opendal_error)
 }

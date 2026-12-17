@@ -220,6 +220,7 @@ pub(crate) fn s3_config_build(
         builder = builder.credential_provider_chain(s3_credential_chain(cfg, loader));
     }
 
+    crate::utils::install_opendal_defaults();
     Operator::new(builder).map_err(from_opendal_error)
 }
 
@@ -497,6 +498,31 @@ mod tests {
             counter.0.load(Ordering::SeqCst),
             1,
             "loader runs without keys"
+        );
+    }
+
+    /// `auto-register-services` is off (see the workspace `opendal` entry), so
+    /// building an operator must install the default HTTP transport itself. A
+    /// request to a closed port must fail on the connection, not on a missing
+    /// transport.
+    #[tokio::test]
+    async fn test_s3_operator_has_an_http_transport_without_auto_registration() {
+        use iceberg::io::{S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_REGION, S3_SECRET_ACCESS_KEY};
+
+        use super::s3_config_build;
+
+        let cfg = s3_config_parse(HashMap::from([
+            (S3_ENDPOINT.to_string(), "http://127.0.0.1:9".to_string()),
+            (S3_REGION.to_string(), "us-east-1".to_string()),
+            (S3_ACCESS_KEY_ID.to_string(), "id".to_string()),
+            (S3_SECRET_ACCESS_KEY.to_string(), "secret".to_string()),
+        ]))
+        .unwrap();
+        let operator = s3_config_build(&cfg, &None, "s3://bucket/key").unwrap();
+        let error = operator.stat("key").await.unwrap_err().to_string();
+        assert!(
+            !error.contains("transport is not installed"),
+            "operator has no HTTP transport: {error}"
         );
     }
 }

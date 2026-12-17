@@ -82,5 +82,6 @@ pub(crate) fn gcs_config_build(cfg: &GcsConfig, path: &str) -> Result<Operator> 
 
     let mut cfg = cfg.clone();
     cfg.bucket = bucket.to_string();
+    crate::utils::install_opendal_defaults();
     Operator::from_config(cfg).map_err(from_opendal_error)
 }

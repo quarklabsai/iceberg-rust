@@ -212,6 +212,7 @@ fn azdls_config_build(
         builder = builder.credential_provider_chain(azdls_credential_chain(config, path, loader));
     }
 
+    crate::utils::install_opendal_defaults();
     opendal::Operator::new(builder).map_err(from_opendal_error)
 }
 

@@ -543,6 +543,7 @@ pub(crate) fn hdfs_native_batch_key(config: &HdfsNativeConfig, path: &str) -> St
 fn hdfs_native_operator_build(config: &HdfsNativeConfig, name_node: &str) -> Result<Operator> {
     let mut cfg = config.clone();
     cfg.name_node = Some(name_node.to_string());
+    crate::utils::install_opendal_defaults();
     Operator::from_config(cfg).map_err(from_opendal_error)
 }
 

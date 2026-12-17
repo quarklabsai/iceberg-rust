@@ -15,6 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Installs OpenDAL's process defaults (its service registry and default HTTP
+/// transport) once, before the first operator is built.
+///
+/// OpenDAL's `auto-register-services` feature would do this from a constructor
+/// before `main`; it is off because that constructor breaks linking of large
+/// binaries on Apple targets. Without the transport every HTTP request fails
+/// with "default HTTP transport is not installed".
+pub(crate) fn install_opendal_defaults() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(opendal::install_default);
+}
+
 pub(crate) fn is_truthy(value: &str) -> bool {
     ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str())
 }
